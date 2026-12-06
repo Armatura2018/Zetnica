@@ -1,0 +1,1335 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import os
+import re
+import sqlite3
+import time
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+# ============================================================
+# ZTech ModMail / Shop Support Bot
+# Python 3.11+ | discord.py 2.x | SQLite in Bothost /app/data
+# ============================================================
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+log = logging.getLogger("ztech")
+
+
+def env_int(name: str, default: int = 0) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"Environment variable {name} must be an integer") from exc
+
+
+TOKEN = os.getenv("BOT_TOKEN") or os.getenv("DISCORD_BOT_TOKEN") or os.getenv("DISCORD_TOKEN")
+GUILD_ID = env_int("GUILD_ID")
+TICKETS_CATEGORY_ID = env_int("TICKETS_CATEGORY_ID")
+STAFF_ROLE_ID = env_int("STAFF_ROLE_ID")
+PRODUCTS_ADMIN_CHANNEL_ID = env_int("PRODUCTS_ADMIN_CHANNEL_ID")
+LOG_CHANNEL_ID = env_int("LOG_CHANNEL_ID")
+
+CUSTOM_EMOJI = os.getenv("CUSTOM_EMOJI", "💠").strip() or "💠"
+BRAND_LOGO_URL = os.getenv("BRAND_LOGO_URL", "").strip()
+BRAND_COLOR = int(os.getenv("BRAND_COLOR", "0x147D78"), 16)
+
+PARTNERSHIP_REQUIREMENTS = {
+    "ru": os.getenv(
+        "PARTNERSHIP_REQUIREMENTS_RU",
+        "**Требования к партнёрству ZTech**\n"
+        "• Опишите вашу компанию или проект.\n"
+        "• Расскажите, какую пользу сотрудничество принесёт обеим сторонам.\n"
+        "• Укажите ваши площадки, аудиторию и контакт для связи.\n"
+        "• Предложения должны быть конкретными и соответствовать тематике ZTech.\n\n"
+        "Нажмите кнопку ниже и отправьте заявку. Команда рассмотрит её и ответит вам.",
+    ),
+    "en": os.getenv(
+        "PARTNERSHIP_REQUIREMENTS_EN",
+        "**ZTech partnership requirements**\n"
+        "• Introduce your company or project.\n"
+        "• Explain the value the partnership would bring to both sides.\n"
+        "• Include your platforms, audience and contact details.\n"
+        "• Proposals should be specific and relevant to ZTech.\n\n"
+        "Press the button below to submit your application. Our team will review it and get back to you.",
+    ),
+}
+
+TEXT: dict[str, dict[str, str]] = {
+    "ru": {
+        "welcome_title": "Добро пожаловать в ZTech Support",
+        "welcome": "Здравствуйте! Выберите язык общения, чтобы начать обращение.",
+        "choose_type_title": "Выберите тип обращения",
+        "choose_type": "Как мы можем вам помочь? Выберите подходящий вариант.",
+        "question": "Вопрос по товару",
+        "purchase": "Покупка товара",
+        "partnership": "Партнёрство",
+        "other": "Другое",
+        "choose_category_title": "Категория товара",
+        "choose_category": "Выберите категорию, которая вас интересует.",
+        "choose_product_title": "Выберите товар",
+        "choose_product": "Выберите нужный товар из списка.",
+        "no_products": "В этой категории пока нет доступных товаров. Вернитесь назад или напишите нам позже.",
+        "back": "Назад",
+        "prev": "Предыдущая",
+        "next": "Следующая",
+        "apply": "Отправить заявку",
+        "question_modal_title": "Вопрос по товару",
+        "question_modal_label": "Опишите ваш вопрос",
+        "other_modal_title": "Новое обращение",
+        "other_modal_label": "Опишите ваше обращение",
+        "partner_modal_title": "Заявка на партнёрство",
+        "partner_modal_label": "Расскажите о вашем предложении",
+        "service_modal_title": "Описание заказа",
+        "service_modal_label": "Опишите, что вы хотите заказать",
+        "submit_placeholder": "Введите подробности здесь...",
+        "pending_title": "Заявка отправлена",
+        "pending_text": "Ваша заявка создана и передана команде ZTech на рассмотрение. Мы сообщим вам результат в этом личном сообщении.",
+        "created_title": "Ваше обращение открыто",
+        "created_text": "Тикет **#{number}** создан. Откройте его по кнопке ниже. Представитель ZTech ответит вам в этом диалоге.",
+        "ticket_title": "Тикет создан",
+        "ticket_wait": "{mention}\nВаше обращение зарегистрировано. Пожалуйста, ожидайте ответа нашего представителя.",
+        "ticket_question": "Вопрос клиента",
+        "ticket_product": "Товар",
+        "ticket_request": "Описание запроса",
+        "ticket_application": "Текст заявки",
+        "open_ticket": "Открыть тикет",
+        "accepted_title": "Заявка принята",
+        "accepted_text": "Ваша заявка одобрена. Тикет открыт — нажмите кнопку ниже, чтобы перейти к команде ZTech.",
+        "rejected_title": "Заявка отклонена",
+        "rejected_text": "К сожалению, мы не можем принять это обращение или предложение. Спасибо за интерес к ZTech.",
+        "closed_title": "Тикет закрыт",
+        "closed_text": "Ваш тикет **#{number}** закрыт. Спасибо, что обратились в ZTech! При необходимости вы можете написать нам снова.",
+        "staff_footer": "Вы общаетесь с представителем ZTech",
+        "customer_footer": "Сообщение клиента · ZTech Support",
+        "staff_message_footer": "Ответ представителя ZTech",
+        "flow_expired": "Сессия меню истекла. Напишите боту ещё раз, чтобы начать новое обращение.",
+        "server_required": "Чтобы открыть тикет, сначала вступите на сервер ZTech.",
+        "already_open": "У вас уже есть открытый тикет. Продолжайте писать сюда — сообщение будет передано нашей команде.",
+        "pending_exists": "Ваша заявка уже находится на рассмотрении команды ZTech.",
+        "staff_only": "Эта кнопка доступна только сотрудникам ZTech.",
+        "ticket_not_found": "Эта команда работает только внутри тикета ZTech.",
+        "admin_channel_only": "Управлять каталогом можно только в выделенном канале магазина.",
+        "admin_only": "Недостаточно прав. Нужна роль команды или право Manage Server.",
+        "product_added": "Товар добавлен в каталог.",
+        "product_removed": "Товар удалён из каталога.",
+        "product_missing": "Товар не найден. Укажите точное русское или английское название.",
+        "category_added": "Категория добавлена.",
+        "category_removed": "Категория и её товары удалены.",
+        "category_missing": "Категория не найдена.",
+        "category_used": "Категория уже существует.",
+        "category_in_use": "Нельзя удалить стандартную категорию, пока в ней есть товары. Сначала удалите товары.",
+        "command_closed": "Тикет закрыт.",
+        "command_deleted": "Тикет удалён.",
+        "transcript_ready": "Транскрипт подготовлен.",
+        "ticket_closed_notice": "Тикет закрыт представителем ZTech.",
+        "application_review": "Новая заявка ожидает решения команды ZTech.",
+        "approve": "Принять",
+        "reject": "Отклонить",
+        "approved_staff": "Заявка принята. Клиент добавлен в тикет.",
+        "rejected_staff": "Заявка отклонена. Пользователь уведомлён.",
+        "ticket_details": "Сведения об обращении",
+        "from_user": "От пользователя",
+        "category": "Категория",
+        "description": "Описание",
+        "attachment": "Вложение",
+        "staff_new_message": "Новое сообщение от представителя ZTech",
+        "customer_new_message": "Новое сообщение от клиента",
+        "language": "Русский",
+    },
+    "en": {
+        "welcome_title": "Welcome to ZTech Support",
+        "welcome": "Hello! Choose your preferred language to start a support request.",
+        "choose_type_title": "Choose a request type",
+        "choose_type": "How can we help you? Please select an option.",
+        "question": "Product question",
+        "purchase": "Purchase a product",
+        "partnership": "Partnership",
+        "other": "Other",
+        "choose_category_title": "Product category",
+        "choose_category": "Choose the category you are interested in.",
+        "choose_product_title": "Choose a product",
+        "choose_product": "Select the product you need.",
+        "no_products": "There are no products in this category yet. Go back or contact us later.",
+        "back": "Back",
+        "prev": "Previous",
+        "next": "Next",
+        "apply": "Submit application",
+        "question_modal_title": "Product question",
+        "question_modal_label": "Describe your question",
+        "other_modal_title": "New request",
+        "other_modal_label": "Describe your request",
+        "partner_modal_title": "Partnership application",
+        "partner_modal_label": "Tell us about your proposal",
+        "service_modal_title": "Order details",
+        "service_modal_label": "Describe what you would like to order",
+        "submit_placeholder": "Enter the details here...",
+        "pending_title": "Application submitted",
+        "pending_text": "Your application has been sent to the ZTech team for review. We will notify you in this direct message.",
+        "created_title": "Your request is open",
+        "created_text": "Ticket **#{number}** has been created. Use the button below to open it. A ZTech representative will reply there.",
+        "ticket_title": "Ticket created",
+        "ticket_wait": "{mention}\nYour request has been registered. Please wait for a member of our team to respond.",
+        "ticket_question": "Customer question",
+        "ticket_product": "Product",
+        "ticket_request": "Request details",
+        "ticket_application": "Application text",
+        "open_ticket": "Open ticket",
+        "accepted_title": "Application accepted",
+        "accepted_text": "Your application has been approved. The ticket is now open — use the button below to contact the ZTech team.",
+        "rejected_title": "Application declined",
+        "rejected_text": "Unfortunately, we are unable to accept this request or proposal. Thank you for your interest in ZTech.",
+        "closed_title": "Ticket closed",
+        "closed_text": "Your ticket **#{number}** has been closed. Thank you for contacting ZTech! You can message us again if you need further help.",
+        "staff_footer": "You are now speaking to a ZTech representative",
+        "customer_footer": "Customer message · ZTech Support",
+        "staff_message_footer": "ZTech representative reply",
+        "flow_expired": "This menu session has expired. DM the bot again to start a new request.",
+        "server_required": "Please join the ZTech server before opening a ticket.",
+        "already_open": "You already have an open ticket. Continue messaging here and your message will be forwarded to our team.",
+        "pending_exists": "Your application is already being reviewed by the ZTech team.",
+        "staff_only": "This button is available to ZTech staff only.",
+        "ticket_not_found": "This command can only be used inside a ZTech ticket.",
+        "admin_channel_only": "The catalog can only be managed in the designated shop channel.",
+        "admin_only": "You do not have permission. A staff role or Manage Server permission is required.",
+        "product_added": "Product added to the catalog.",
+        "product_removed": "Product removed from the catalog.",
+        "product_missing": "Product not found. Enter its exact Russian or English name.",
+        "category_added": "Category added.",
+        "category_removed": "Category and its products removed.",
+        "category_missing": "Category not found.",
+        "category_used": "That category already exists.",
+        "category_in_use": "Remove the products in this category before deleting it.",
+        "command_closed": "Ticket closed.",
+        "command_deleted": "Ticket deleted.",
+        "transcript_ready": "Transcript prepared.",
+        "ticket_closed_notice": "The ticket was closed by a ZTech representative.",
+        "application_review": "A new application is waiting for the ZTech team to review it.",
+        "approve": "Accept",
+        "reject": "Decline",
+        "approved_staff": "Application accepted. The customer has been added to the ticket.",
+        "rejected_staff": "Application declined. The user has been notified.",
+        "ticket_details": "Request details",
+        "from_user": "Submitted by",
+        "category": "Category",
+        "description": "Description",
+        "attachment": "Attachment",
+        "staff_new_message": "New message from the ZTech team",
+        "customer_new_message": "New message from the customer",
+        "language": "English",
+    },
+}
+
+DEFAULT_CATEGORIES = [
+    ("services", "Сервисы", "Services"),
+    ("airports", "Аэропорты", "Airports"),
+    ("destinations", "Направления", "Destinations"),
+    ("assets", "Ассеты", "Assets"),
+]
+
+
+def tr(lang: str, key: str, **kwargs: Any) -> str:
+    lang = "en" if lang == "en" else "ru"
+    return TEXT[lang].get(key, key).format(**kwargs)
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def make_embed(
+    lang: str,
+    title: str,
+    description: str,
+    *,
+    footer_key: str | None = None,
+    footer_text: str | None = None,
+    color: int | None = None,
+) -> discord.Embed:
+    """Use native Discord embeds: author/header, color stripe, footer and timestamp."""
+    embed = discord.Embed(
+        title=f"{CUSTOM_EMOJI} {title}"[:256],
+        description=description[:4096],
+        color=color if color is not None else BRAND_COLOR,
+        timestamp=now_utc(),
+    )
+    if BRAND_LOGO_URL:
+        embed.set_author(name="ZTech Customer Care", icon_url=BRAND_LOGO_URL)
+        embed.set_thumbnail(url=BRAND_LOGO_URL)
+    else:
+        embed.set_author(name="ZTech Customer Care")
+    footer = footer_text or (tr(lang, footer_key) if footer_key else "ZTech Support")
+    embed.set_footer(text=footer[:2048])
+    return embed
+
+
+def safe_text(value: str, limit: int = 3900) -> str:
+    value = value.strip()
+    return value if len(value) <= limit else value[: limit - 3] + "..."
+
+
+def slugify(value: str) -> str:
+    """Convert a product's first word to a Discord-safe English channel slug."""
+    translit = {
+        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+        "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+        "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+        "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+        "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    }
+    word = (value.strip().split() or ["product"])[0].lower()
+    word = "".join(translit.get(ch, ch) for ch in word)
+    word = unicodedata.normalize("NFKD", word).encode("ascii", "ignore").decode("ascii")
+    word = re.sub(r"[^a-z0-9-]+", "-", word).strip("-")
+    return (word[:45] or "product")
+
+
+class Database:
+    def __init__(self) -> None:
+        data_dir = Path(os.getenv("DATA_DIR", "/app/data"))
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self.path = Path(os.getenv("DATABASE_PATH", str(data_dir / "ztech.db")))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.init()
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.path), timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 30000")
+        return conn
+
+    def init(self) -> None:
+        with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS categories (
+                    key TEXT PRIMARY KEY,
+                    name_ru TEXT NOT NULL,
+                    name_en TEXT NOT NULL,
+                    is_default INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS products (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category_key TEXT NOT NULL,
+                    name_ru TEXT NOT NULL,
+                    name_en TEXT NOT NULL,
+                    description_ru TEXT NOT NULL DEFAULT '',
+                    description_en TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(category_key) REFERENCES categories(key) ON DELETE CASCADE,
+                    UNIQUE(category_key, name_ru),
+                    UNIQUE(category_key, name_en)
+                );
+                CREATE TABLE IF NOT EXISTS counters (
+                    name TEXT PRIMARY KEY,
+                    next_value INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS tickets (
+                    ticket_no INTEGER PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL UNIQUE,
+                    user_id INTEGER NOT NULL,
+                    lang TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    category_key TEXT NOT NULL DEFAULT '',
+                    product_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    channel_base TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    closed_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_tickets_user_status ON tickets(user_id, status);
+                """
+            )
+            for key, name_ru, name_en in DEFAULT_CATEGORIES:
+                conn.execute(
+                    "INSERT OR IGNORE INTO categories(key, name_ru, name_en, is_default) VALUES (?, ?, ?, 1)",
+                    (key, name_ru, name_en),
+                )
+
+    def next_ticket_number(self) -> int:
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT next_value FROM counters WHERE name='ticket'").fetchone()
+            if row is None:
+                number = 1
+                conn.execute("INSERT INTO counters(name, next_value) VALUES('ticket', 2)")
+            else:
+                number = int(row["next_value"])
+                conn.execute("UPDATE counters SET next_value=? WHERE name='ticket'", (number + 1,))
+            conn.commit()
+            return number
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def add_ticket(self, *, number: int, guild_id: int, channel_id: int, user_id: int,
+                   lang: str, kind: str, category_key: str, product_name: str,
+                   status: str, channel_base: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """INSERT INTO tickets(ticket_no, guild_id, channel_id, user_id, lang, kind,
+                   category_key, product_name, status, channel_base, created_at)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (number, guild_id, channel_id, user_id, lang, kind, category_key,
+                 product_name, status, channel_base, now_utc().isoformat()),
+            )
+
+    def ticket_by_channel(self, channel_id: int) -> sqlite3.Row | None:
+        with self.connect() as conn:
+            return conn.execute("SELECT * FROM tickets WHERE channel_id=?", (channel_id,)).fetchone()
+
+    def ticket_by_number(self, number: int) -> sqlite3.Row | None:
+        with self.connect() as conn:
+            return conn.execute("SELECT * FROM tickets WHERE ticket_no=?", (number,)).fetchone()
+
+    def pending_tickets(self) -> list[sqlite3.Row]:
+        with self.connect() as conn:
+            return conn.execute("SELECT * FROM tickets WHERE status='pending'").fetchall()
+
+    def latest_ticket_for_user(self, user_id: int, statuses: tuple[str, ...] = ("open",)) -> sqlite3.Row | None:
+        placeholders = ",".join("?" for _ in statuses)
+        with self.connect() as conn:
+            return conn.execute(
+                f"SELECT * FROM tickets WHERE user_id=? AND status IN ({placeholders}) ORDER BY ticket_no DESC LIMIT 1",
+                (user_id, *statuses),
+            ).fetchone()
+
+    def update_ticket_status(self, number: int, status: str) -> None:
+        closed_at = now_utc().isoformat() if status in {"closed", "deleted", "declined"} else ""
+        with self.connect() as conn:
+            conn.execute("UPDATE tickets SET status=?, closed_at=? WHERE ticket_no=?",
+                         (status, closed_at, number))
+
+    def list_categories(self) -> list[sqlite3.Row]:
+        with self.connect() as conn:
+            return conn.execute("SELECT * FROM categories ORDER BY is_default DESC, name_en COLLATE NOCASE").fetchall()
+
+    def get_category(self, key: str) -> sqlite3.Row | None:
+        with self.connect() as conn:
+            return conn.execute("SELECT * FROM categories WHERE key=?", (key.lower(),)).fetchone()
+
+    def add_category(self, key: str, name_ru: str, name_en: str) -> bool:
+        try:
+            with self.connect() as conn:
+                conn.execute("INSERT INTO categories(key, name_ru, name_en, is_default) VALUES (?, ?, ?, 0)",
+                             (key, name_ru, name_en))
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def remove_category(self, key: str) -> tuple[bool, bool]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT is_default FROM categories WHERE key=?", (key,)).fetchone()
+            if row is None:
+                return False, False
+            product_count = conn.execute("SELECT COUNT(*) AS n FROM products WHERE category_key=?", (key,)).fetchone()["n"]
+            if row["is_default"] and product_count:
+                return True, False
+            conn.execute("DELETE FROM products WHERE category_key=?", (key,))
+            conn.execute("DELETE FROM categories WHERE key=?", (key,))
+            return True, True
+
+    def list_products(self, category_key: str) -> list[sqlite3.Row]:
+        with self.connect() as conn:
+            return conn.execute("SELECT * FROM products WHERE category_key=? ORDER BY name_en COLLATE NOCASE",
+                                (category_key,)).fetchall()
+
+    def add_product(self, category_key: str, name_ru: str, name_en: str,
+                    description_ru: str = "", description_en: str = "") -> bool:
+        try:
+            with self.connect() as conn:
+                conn.execute(
+                    """INSERT INTO products(category_key, name_ru, name_en, description_ru, description_en)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (category_key, name_ru, name_en, description_ru, description_en),
+                )
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def remove_product(self, category_key: str, exact_name: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM products WHERE category_key=? AND (name_ru=? OR name_en=?)",
+                (category_key, exact_name, exact_name),
+            )
+            return cur.rowcount > 0
+
+
+class ZTechBot(commands.Bot):
+    def __init__(self) -> None:
+        intents = discord.Intents.default()
+        intents.guilds = True
+        intents.members = True
+        intents.messages = True
+        intents.message_content = True
+        super().__init__(command_prefix="!", intents=intents)
+        self.db = Database()
+        self.flows: dict[int, DMFlow] = {}
+
+    async def setup_hook(self) -> None:
+        if GUILD_ID:
+            guild_obj = discord.Object(id=GUILD_ID)
+            self.tree.copy_global_to(guild=guild_obj)
+            await self.tree.sync(guild=guild_obj)
+            log.info("Slash commands synced to guild %s", GUILD_ID)
+        else:
+            await self.tree.sync()
+            log.warning("GUILD_ID is empty: commands were synced globally")
+        # Re-register the staff approval buttons for any applications that were
+        # still waiting when the process restarted.
+        for row in self.db.pending_tickets():
+            self.add_view(ApprovalView(int(row["ticket_no"]), int(row["user_id"]), row["lang"]))
+
+    async def on_ready(self) -> None:
+        log.info("ZTech bot ready as %s (%s)", self.user, self.user.id if self.user else "unknown")
+
+    def get_staff_role(self, guild: discord.Guild) -> discord.Role | None:
+        return guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
+
+    def is_staff(self, member: discord.Member) -> bool:
+        if member.guild_permissions.manage_guild or member.guild_permissions.administrator:
+            return True
+        role = self.get_staff_role(member.guild)
+        return bool(role and role in member.roles)
+
+    async def get_member(self, guild: discord.Guild, user_id: int) -> discord.Member | None:
+        member = guild.get_member(user_id)
+        if member:
+            return member
+        try:
+            return await guild.fetch_member(user_id)
+        except discord.HTTPException:
+            return None
+
+    async def notify_user(self, user_id: int, lang: str, embed: discord.Embed,
+                          channel: discord.TextChannel | None = None, *, link_label: str | None = None) -> None:
+        user = self.get_user(user_id)
+        if user is None:
+            try:
+                user = await self.fetch_user(user_id)
+            except discord.HTTPException:
+                return
+        view = TicketLinkView(channel.jump_url, link_label or tr(lang, "open_ticket")) if channel else None
+        flow = self.flows.get(user_id)
+        # For an in-progress DM flow, keep using the same bot panel and edit it.
+        if flow and flow.message:
+            try:
+                await flow.message.edit(embed=embed, view=view)
+                return
+            except discord.HTTPException:
+                pass
+        try:
+            await user.send(embed=embed, view=view)
+        except discord.Forbidden:
+            log.info("Could not DM user %s (DMs disabled)", user_id)
+
+    async def relay_to_user(self, ticket: sqlite3.Row, message: discord.Message) -> None:
+        lang = ticket["lang"]
+        user = self.get_user(int(ticket["user_id"]))
+        if user is None:
+            try:
+                user = await self.fetch_user(int(ticket["user_id"]))
+            except discord.HTTPException:
+                return
+        content = safe_text(message.content or "*(attachment / embed)*", 3900)
+        if message.attachments:
+            urls = "\n".join(f"[{a.filename}]({a.url})" for a in message.attachments)
+            content = safe_text(f"{content}\n\n{tr(lang, 'attachment')}:\n{urls}", 3900)
+        embed = make_embed(lang, tr(lang, "staff_new_message"), content, footer_key="staff_message_footer")
+        if message.author.display_avatar:
+            embed.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
+        try:
+            await user.send(embed=embed)
+        except discord.Forbidden:
+            log.info("Could not relay ticket message to user %s", ticket["user_id"])
+
+    async def relay_to_ticket(self, ticket: sqlite3.Row, message: discord.Message) -> None:
+        channel = self.get_channel(int(ticket["channel_id"]))
+        if not isinstance(channel, discord.TextChannel):
+            try:
+                channel = await self.fetch_channel(int(ticket["channel_id"]))
+            except discord.HTTPException:
+                return
+        lang = ticket["lang"]
+        content = safe_text(message.content or "*(attachment / embed)*", 3900)
+        if message.attachments:
+            urls = "\n".join(f"[{a.filename}]({a.url})" for a in message.attachments)
+            content = safe_text(f"{content}\n\n{tr(lang, 'attachment')}:\n{urls}", 3900)
+        embed = make_embed(lang, tr(lang, "customer_new_message"), content, footer_key="customer_footer")
+        embed.set_author(name=str(message.author), icon_url=message.author.display_avatar.url)
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            log.exception("Could not relay DM from %s to ticket %s", message.author.id, ticket["ticket_no"])
+
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot:
+            return
+
+        # DM from a customer: react, open the wizard, or relay into the active ModMail ticket.
+        if isinstance(message.channel, discord.DMChannel):
+            try:
+                emoji = discord.PartialEmoji.from_str(CUSTOM_EMOJI)
+                await message.add_reaction(emoji)
+            except (discord.HTTPException, ValueError, TypeError):
+                # Custom emoji can be unavailable in DMs; a standard reaction is a safe fallback.
+                try:
+                    await message.add_reaction("💠")
+                except discord.HTTPException:
+                    pass
+
+            active = self.db.latest_ticket_for_user(message.author.id, ("open",))
+            if active:
+                await self.relay_to_ticket(active, message)
+                return
+            pending = self.db.latest_ticket_for_user(message.author.id, ("pending",))
+            if pending:
+                lang = pending["lang"]
+                embed = make_embed(lang, tr(lang, "pending_title"), tr(lang, "pending_exists"))
+                flow = self.flows.get(message.author.id)
+                if flow and flow.message:
+                    await flow.set_panel(embed)
+                else:
+                    try:
+                        await message.author.send(embed=embed)
+                    except discord.HTTPException:
+                        pass
+                return
+            flow = self.flows.get(message.author.id)
+            if flow and flow.message and (time.monotonic() - flow.last_activity) < 900:
+                return
+            if flow:
+                self.flows.pop(message.author.id, None)
+            flow = DMFlow(self, message.author)
+            self.flows[message.author.id] = flow
+            await flow.start()
+            return
+
+        # Staff message in an open ticket: deliver it to the customer's DM.
+        if isinstance(message.channel, discord.TextChannel):
+            ticket = self.db.ticket_by_channel(message.channel.id)
+            if ticket and ticket["status"] == "open":
+                member = message.author if isinstance(message.author, discord.Member) else None
+                if member and self.is_staff(member):
+                    await self.relay_to_user(ticket, message)
+
+
+bot = ZTechBot()
+
+
+class TicketLinkView(discord.ui.View):
+    def __init__(self, url: str, label: str) -> None:
+        super().__init__(timeout=None)
+        self.add_item(discord.ui.Button(label=label[:80], style=discord.ButtonStyle.link, url=url))
+
+
+class DMFlow:
+    def __init__(self, client: ZTechBot, user: discord.User | discord.Member) -> None:
+        self.bot = client
+        self.user = user
+        self.lang = "en"
+        self.message: discord.Message | None = None
+        self.selected_category = ""
+        self.last_activity = time.monotonic()
+
+    def touch(self) -> None:
+        self.last_activity = time.monotonic()
+
+    async def start(self) -> None:
+        try:
+            dm = self.user.dm_channel or await self.user.create_dm()
+            embed = make_embed(
+                "en", "ZTech Support",
+                "Выберите язык общения / Choose your preferred language.",
+                footer_text="ZTech Customer Care",
+            )
+            self.message = await dm.send(embed=embed, view=LanguageView(self))
+        except discord.Forbidden:
+            log.info("User %s has DMs disabled", self.user.id)
+
+    async def edit_from_interaction(self, interaction: discord.Interaction,
+                                    embed: discord.Embed, view: discord.ui.View | None) -> None:
+        self.touch()
+        if interaction.response.is_done():
+            if self.message:
+                await self.message.edit(embed=embed, view=view)
+        else:
+            await interaction.response.edit_message(embed=embed, view=view)
+            if interaction.message:
+                self.message = interaction.message
+
+    async def show_main(self, interaction: discord.Interaction) -> None:
+        embed = make_embed(self.lang, tr(self.lang, "choose_type_title"), tr(self.lang, "choose_type"))
+        await self.edit_from_interaction(interaction, embed, MainCategoryView(self))
+
+    async def show_product_categories(self, interaction: discord.Interaction) -> None:
+        cats = bot.db.list_categories()[:25]
+        if not cats:
+            embed = make_embed(self.lang, tr(self.lang, "choose_category_title"), tr(self.lang, "no_products"))
+            await self.edit_from_interaction(interaction, embed, BackToMainView(self))
+            return
+        embed = make_embed(self.lang, tr(self.lang, "choose_category_title"), tr(self.lang, "choose_category"))
+        await self.edit_from_interaction(interaction, embed, CategoryMenuView(self, cats))
+
+    async def show_products(self, interaction: discord.Interaction, category_key: str, page: int = 0) -> None:
+        category = bot.db.get_category(category_key)
+        if not category:
+            embed = make_embed(self.lang, tr(self.lang, "choose_category_title"), tr(self.lang, "category_missing"))
+            await self.edit_from_interaction(interaction, embed, BackToCategoriesView(self))
+            return
+        products = bot.db.list_products(category_key)
+        if not products:
+            embed = make_embed(self.lang, tr(self.lang, "choose_product_title"), tr(self.lang, "no_products"))
+            await self.edit_from_interaction(interaction, embed, BackToCategoriesView(self))
+            return
+        total_pages = max(1, (len(products) + 24) // 25)
+        page = max(0, min(page, total_pages - 1))
+        name = category["name_en"] if self.lang == "en" else category["name_ru"]
+        embed = make_embed(
+            self.lang,
+            tr(self.lang, "choose_product_title"),
+            f"**{name}**\n{tr(self.lang, 'choose_product')}\n\n*{page + 1}/{total_pages}*",
+        )
+        await self.edit_from_interaction(interaction, embed, ProductMenuView(self, category_key, products, page, total_pages))
+
+    async def set_panel(self, embed: discord.Embed, view: discord.ui.View | None = None) -> None:
+        self.touch()
+        if self.message:
+            try:
+                await self.message.edit(embed=embed, view=view)
+            except discord.HTTPException:
+                pass
+
+    async def finish_request(self, *, kind: str, description: str, product: dict[str, Any] | None = None) -> None:
+        guild = bot.get_guild(GUILD_ID) if GUILD_ID else None
+        if guild is None:
+            await self.set_panel(make_embed(self.lang, "ZTech", "Guild configuration is missing."))
+            return
+        member = await bot.get_member(guild, self.user.id)
+        if member is None:
+            await self.set_panel(make_embed(self.lang, "ZTech", tr(self.lang, "server_required")))
+            return
+
+        active = bot.db.latest_ticket_for_user(self.user.id, ("open",))
+        if active:
+            channel = guild.get_channel(int(active["channel_id"]))
+            embed = make_embed(self.lang, tr(self.lang, "created_title"), tr(self.lang, "already_open"))
+            await self.set_panel(embed, TicketLinkView(channel.jump_url, tr(self.lang, "open_ticket")) if isinstance(channel, discord.TextChannel) else None)
+            return
+        pending = bot.db.latest_ticket_for_user(self.user.id, ("pending",))
+        if pending:
+            await self.set_panel(make_embed(self.lang, tr(self.lang, "pending_title"), tr(self.lang, "pending_exists")))
+            return
+
+        category_key = product["category_key"] if product else ""
+        product_name = (product["name_en"] if self.lang == "en" else product["name_ru"]) if product else ""
+        number = bot.db.next_ticket_number()
+        approval_required = kind in {"partnership", "other"}
+        # Channel names must stay English even when the customer selected Russian.
+        channel_product_name = product["name_en"] if product else product_name
+        base = self.channel_base(kind, category_key, channel_product_name)
+        lang_flag = "🇷🇺" if self.lang == "ru" else "🇬🇧"
+        channel_name = f"{lang_flag}-{base}-{number:04d}"
+
+        parent = guild.get_channel(TICKETS_CATEGORY_ID) if TICKETS_CATEGORY_ID else None
+        staff_role = guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
+        if not isinstance(parent, discord.CategoryChannel) or staff_role is None:
+            await self.set_panel(make_embed(self.lang, "ZTech setup", "Set valid TICKETS_CATEGORY_ID and STAFF_ROLE_ID environment variables."))
+            return
+
+        overwrites: dict[Any, discord.PermissionOverwrite] = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            staff_role: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+        }
+        bot_member = guild.me
+        if bot_member is not None:
+            overwrites[bot_member] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+                manage_channels=True, manage_messages=True, attach_files=True, embed_links=True,
+            )
+        if not approval_required:
+            overwrites[member] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True, attach_files=True, embed_links=True
+            )
+
+        topic = f"ZTech ticket #{number:04d} | user={self.user.id} | kind={kind}"
+        try:
+            channel = await guild.create_text_channel(
+                name=channel_name,
+                category=parent,
+                overwrites=overwrites,
+                topic=topic[:1024],
+                reason=f"ZTech ticket #{number:04d}",
+            )
+        except discord.HTTPException:
+            # Some guild configurations may reject emoji channel names. Try once without the flag.
+            try:
+                channel = await guild.create_text_channel(
+                    name=f"{base}-{number:04d}", category=parent, overwrites=overwrites,
+                    topic=topic[:1024], reason=f"ZTech ticket #{number:04d}",
+                )
+            except discord.HTTPException:
+                log.exception("Could not create ticket channel %s", channel_name)
+                await self.set_panel(make_embed(
+                    self.lang, "ZTech Support",
+                    "Не удалось создать тикет. Сообщите администрации ZTech. / We could not create the ticket. Please contact ZTech staff.",
+                ))
+                return
+
+        status = "pending" if approval_required else "open"
+        bot.db.add_ticket(
+            number=number, guild_id=guild.id, channel_id=channel.id, user_id=self.user.id,
+            lang=self.lang, kind=kind, category_key=category_key,
+            product_name=product_name, status=status, channel_base=base,
+        )
+
+        if approval_required:
+            title = tr(self.lang, "application_review")
+            fields = (
+                f"**{tr(self.lang, 'from_user')}:** {self.user} (`{self.user.id}`)\n"
+                f"**{tr(self.lang, 'category')}:** {tr(self.lang, kind)}\n\n"
+                f"**{tr(self.lang, 'ticket_application')}:**\n{safe_text(description, 3000)}"
+            )
+            embed = make_embed(self.lang, title, fields, footer_key="staff_footer")
+            await channel.send(embed=embed, view=ApprovalView(number, self.user.id, self.lang))
+            pending_embed = make_embed(self.lang, tr(self.lang, "pending_title"), tr(self.lang, "pending_text"))
+            await self.set_panel(pending_embed)
+            return
+
+        detail_lines = []
+        if product_name:
+            detail_lines.append(f"**{tr(self.lang, 'ticket_product')}:** {product_name}")
+        if kind == "question":
+            detail_lines.append(f"**{tr(self.lang, 'ticket_question')}:**\n{safe_text(description, 2500)}")
+        elif description:
+            detail_lines.append(f"**{tr(self.lang, 'ticket_request')}:**\n{safe_text(description, 2500)}")
+        body = "\n\n".join(detail_lines) if detail_lines else tr(self.lang, "ticket_wait", mention=member.mention)
+        embed = make_embed(self.lang, tr(self.lang, "ticket_title"), body, footer_key="staff_footer")
+        await channel.send(
+            content=tr(self.lang, "ticket_wait", mention=member.mention),
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
+        )
+        dm_embed = make_embed(self.lang, tr(self.lang, "created_title"), tr(self.lang, "created_text", number=f"{number:04d}"))
+        await self.set_panel(dm_embed, TicketLinkView(channel.jump_url, tr(self.lang, "open_ticket")))
+
+    @staticmethod
+    def channel_base(kind: str, category_key: str, product_name: str) -> str:
+        if kind == "partnership":
+            return "partnership"
+        if kind == "other" or kind == "question":
+            return "other"
+        if category_key == "services":
+            return "service"
+        if category_key == "assets":
+            return "assets"
+        if category_key in {"airports", "destinations"}:
+            return slugify(product_name)
+        return slugify(product_name or category_key or "other")
+
+
+class LanguageView(discord.ui.View):
+    def __init__(self, flow: DMFlow) -> None:
+        super().__init__(timeout=900)
+        self.flow = flow
+
+    @discord.ui.button(label="Русский 🇷🇺", style=discord.ButtonStyle.primary, custom_id="ztech:lang:ru")
+    async def russian(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.flow.lang = "ru"
+        await self.flow.show_main(interaction)
+
+    @discord.ui.button(label="English 🇬🇧", style=discord.ButtonStyle.secondary, custom_id="ztech:lang:en")
+    async def english(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.flow.lang = "en"
+        await self.flow.show_main(interaction)
+
+
+class ActionButton(discord.ui.Button):
+    """A button whose label is localized when its view is created."""
+    def __init__(self, *, label: str, style: discord.ButtonStyle,
+                 action: Callable[[discord.Interaction], Awaitable[None]],
+                 row: int | None = None, custom_id: str | None = None) -> None:
+        super().__init__(label=label[:80], style=style, row=row, custom_id=custom_id)
+        self.action = action
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.action(interaction)
+
+
+class MainCategoryView(discord.ui.View):
+    def __init__(self, flow: DMFlow) -> None:
+        super().__init__(timeout=900)
+        self.flow = flow
+        self.add_item(ActionButton(label=tr(flow.lang, "question"), style=discord.ButtonStyle.primary,
+                                   action=self.question, row=0))
+        self.add_item(ActionButton(label=tr(flow.lang, "purchase"), style=discord.ButtonStyle.success,
+                                   action=self.purchase, row=0))
+        self.add_item(ActionButton(label=tr(flow.lang, "partnership"), style=discord.ButtonStyle.secondary,
+                                   action=self.partnership, row=1))
+        self.add_item(ActionButton(label=tr(flow.lang, "other"), style=discord.ButtonStyle.secondary,
+                                   action=self.other, row=1))
+
+    async def question(self, interaction: discord.Interaction) -> None:
+        self.flow.touch()
+        await interaction.response.send_modal(RequestModal(self.flow, "question"))
+
+    async def purchase(self, interaction: discord.Interaction) -> None:
+        await self.flow.show_product_categories(interaction)
+
+    async def partnership(self, interaction: discord.Interaction) -> None:
+        text = PARTNERSHIP_REQUIREMENTS[self.flow.lang]
+        embed = make_embed(self.flow.lang, tr(self.flow.lang, "partnership"), text)
+        await self.flow.edit_from_interaction(interaction, embed, PartnershipInfoView(self.flow))
+
+    async def other(self, interaction: discord.Interaction) -> None:
+        self.flow.touch()
+        await interaction.response.send_modal(RequestModal(self.flow, "other"))
+
+
+class PartnershipInfoView(discord.ui.View):
+    def __init__(self, flow: DMFlow) -> None:
+        super().__init__(timeout=900)
+        self.flow = flow
+        self.add_item(ActionButton(label=tr(flow.lang, "apply"), style=discord.ButtonStyle.primary,
+                                   action=self.apply, row=0))
+        self.add_item(ActionButton(label=tr(flow.lang, "back"), style=discord.ButtonStyle.secondary,
+                                   action=self.back, row=0))
+
+    async def apply(self, interaction: discord.Interaction) -> None:
+        self.flow.touch()
+        await interaction.response.send_modal(RequestModal(self.flow, "partnership"))
+
+    async def back(self, interaction: discord.Interaction) -> None:
+        await self.flow.show_main(interaction)
+
+
+class CategorySelect(discord.ui.Select):
+    def __init__(self, flow: DMFlow, categories: list[sqlite3.Row]) -> None:
+        options = [
+            discord.SelectOption(
+                label=(row["name_en"] if flow.lang == "en" else row["name_ru"])[:100],
+                value=row["key"],
+            )
+            for row in categories
+        ]
+        super().__init__(placeholder=tr(flow.lang, "choose_category")[:150], min_values=1, max_values=1, options=options)
+        self.flow = flow
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.flow.show_products(interaction, self.values[0], 0)
+
+
+class CategoryMenuView(discord.ui.View):
+    def __init__(self, flow: DMFlow, categories: list[sqlite3.Row]) -> None:
+        super().__init__(timeout=900)
+        self.add_item(CategorySelect(flow, categories))
+        self.add_item(BackToMainButton(flow))
+
+
+class BackToMainButton(discord.ui.Button):
+    def __init__(self, flow: DMFlow) -> None:
+        super().__init__(label=tr(flow.lang, "back"), style=discord.ButtonStyle.secondary, row=1)
+        self.flow = flow
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.flow.show_main(interaction)
+
+
+class BackToMainView(discord.ui.View):
+    def __init__(self, flow: DMFlow) -> None:
+        super().__init__(timeout=900)
+        self.add_item(BackToMainButton(flow))
+
+
+class BackToCategoriesView(discord.ui.View):
+    def __init__(self, flow: DMFlow) -> None:
+        super().__init__(timeout=900)
+        self.flow = flow
+        self.add_item(BackToCategoriesButton(flow))
+
+
+class BackToCategoriesButton(discord.ui.Button):
+    def __init__(self, flow: DMFlow) -> None:
+        super().__init__(label=tr(flow.lang, "back"), style=discord.ButtonStyle.secondary)
+        self.flow = flow
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.flow.show_product_categories(interaction)
+
+
+class ProductSelect(discord.ui.Select):
+    def __init__(self, flow: DMFlow, products: list[sqlite3.Row]) -> None:
+        self.flow = flow
+        self.products = {str(row["id"]): dict(row) for row in products}
+        options = []
+        for row in products:
+            name = row["name_en"] if flow.lang == "en" else row["name_ru"]
+            desc = row["description_en"] if flow.lang == "en" else row["description_ru"]
+            options.append(discord.SelectOption(label=name[:100], value=str(row["id"]), description=(desc[:100] if desc else None)))
+        super().__init__(placeholder=tr(flow.lang, "choose_product")[:150], min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        product = self.products[self.values[0]]
+        if product["category_key"] == "services":
+            self.flow.touch()
+            await interaction.response.send_modal(RequestModal(self.flow, "service", product=product))
+        else:
+            await interaction.response.defer()
+            await self.flow.finish_request(kind="purchase", description="", product=product)
+
+
+class ProductMenuView(discord.ui.View):
+    def __init__(self, flow: DMFlow, category_key: str, products: list[sqlite3.Row], page: int, total_pages: int) -> None:
+        super().__init__(timeout=900)
+        start = page * 25
+        self.add_item(ProductSelect(flow, products[start:start + 25]))
+        self.add_item(BackToCategoriesButton(flow))
+        if page > 0:
+            self.add_item(ProductPageButton(flow, category_key, page - 1, tr(flow.lang, "prev"), discord.ButtonStyle.secondary))
+        if page + 1 < total_pages:
+            self.add_item(ProductPageButton(flow, category_key, page + 1, tr(flow.lang, "next"), discord.ButtonStyle.secondary))
+
+
+class ProductPageButton(discord.ui.Button):
+    def __init__(self, flow: DMFlow, category_key: str, page: int, label: str, style: discord.ButtonStyle) -> None:
+        super().__init__(label=label, style=style, row=2)
+        self.flow = flow
+        self.category_key = category_key
+        self.page = page
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.flow.show_products(interaction, self.category_key, self.page)
+
+
+class RequestModal(discord.ui.Modal):
+    def __init__(self, flow: DMFlow, kind: str, product: dict[str, Any] | None = None) -> None:
+        self.flow = flow
+        self.kind = kind
+        self.product = product
+        title_key = {
+            "question": "question_modal_title",
+            "other": "other_modal_title",
+            "partnership": "partner_modal_title",
+            "service": "service_modal_title",
+        }[kind]
+        label_key = {
+            "question": "question_modal_label",
+            "other": "other_modal_label",
+            "partnership": "partner_modal_label",
+            "service": "service_modal_label",
+        }[kind]
+        super().__init__(title=tr(flow.lang, title_key)[:45], timeout=600)
+        self.details = discord.ui.TextInput(
+            label=tr(flow.lang, label_key)[:45],
+            placeholder=tr(flow.lang, "submit_placeholder")[:100],
+            style=discord.TextStyle.paragraph,
+            min_length=3,
+            max_length=4000,
+            required=True,
+        )
+        self.add_item(self.details)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await self.flow.finish_request(kind=self.kind, description=str(self.details.value), product=self.product)
+
+
+class ApprovalView(discord.ui.View):
+    def __init__(self, ticket_no: int, user_id: int, lang: str) -> None:
+        super().__init__(timeout=None)
+        self.ticket_no = ticket_no
+        self.user_id = user_id
+        self.lang = lang
+        self.add_item(ActionButton(
+            label=tr(lang, "approve"), style=discord.ButtonStyle.success,
+            action=self.accept, custom_id=f"ztech:application:accept:{ticket_no}", row=0,
+        ))
+        self.add_item(ActionButton(
+            label=tr(lang, "reject"), style=discord.ButtonStyle.danger,
+            action=self.reject, custom_id=f"ztech:application:reject:{ticket_no}", row=0,
+        ))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not isinstance(interaction.user, discord.Member) or not bot.is_staff(interaction.user):
+            await interaction.response.send_message(tr(self.lang, "staff_only"), ephemeral=True)
+            return False
+        return True
+
+    async def accept(self, interaction: discord.Interaction) -> None:
+        row = bot.db.ticket_by_number(self.ticket_no)
+        if not row or row["status"] != "pending":
+            await interaction.response.send_message("This application is no longer pending.", ephemeral=True)
+            return
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message("Guild not found.", ephemeral=True)
+            return
+        member = await bot.get_member(guild, self.user_id)
+        if member is None:
+            await interaction.response.send_message("The applicant is no longer a member of this server.", ephemeral=True)
+            return
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message("Ticket channel not found.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        overwrites = channel.overwrites
+        overwrites[member] = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True, attach_files=True, embed_links=True
+        )
+        await channel.edit(overwrites=overwrites, reason=f"Application #{self.ticket_no:04d} accepted")
+        bot.db.update_ticket_status(self.ticket_no, "open")
+        try:
+            await channel.purge(limit=None)
+        except discord.HTTPException:
+            log.exception("Could not clear approval ticket %s; check Manage Messages permission", self.ticket_no)
+        wait_text = tr(self.lang, "ticket_wait", mention="").replace("\n", " ").strip()
+        wait_embed = make_embed(self.lang, tr(self.lang, "ticket_title"), wait_text, footer_key="staff_footer")
+        await channel.send(
+            content=member.mention,
+            embed=wait_embed,
+            allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
+        )
+        accepted = make_embed(self.lang, tr(self.lang, "accepted_title"), tr(self.lang, "accepted_text"))
+        await bot.notify_user(self.user_id, self.lang, accepted, channel)
+        await interaction.followup.send(tr(self.lang, "approved_staff"), ephemeral=True)
+
+    async def reject(self, interaction: discord.Interaction) -> None:
+        row = bot.db.ticket_by_number(self.ticket_no)
+        if not row or row["status"] != "pending":
+            await interaction.response.send_message("This application is no longer pending.", ephemeral=True)
+            return
+        channel = interaction.channel
+        bot.db.update_ticket_status(self.ticket_no, "declined")
+        if isinstance(channel, discord.TextChannel):
+            try:
+                await channel.edit(name=f"declined-{self.ticket_no:04d}")
+            except discord.HTTPException:
+                pass
+        declined = make_embed(self.lang, tr(self.lang, "rejected_title"), tr(self.lang, "rejected_text"))
+        await bot.notify_user(self.user_id, self.lang, declined)
+        bot.flows.pop(self.user_id, None)
+        await interaction.response.edit_message(
+            embed=make_embed(self.lang, tr(self.lang, "rejected_title"), tr(self.lang, "rejected_staff")),
+            view=None,
+        )
+
+
+async def staff_and_ticket(interaction: discord.Interaction) -> sqlite3.Row | None:
+    if not isinstance(interaction.user, discord.Member) or not bot.is_staff(interaction.user):
+        await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
+        return None
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message(tr("en", "ticket_not_found"), ephemeral=True)
+        return None
+    row = bot.db.ticket_by_channel(interaction.channel.id)
+    if row is None:
+        await interaction.response.send_message(tr("en", "ticket_not_found"), ephemeral=True)
+        return None
+    return row
+
+
+async def check_catalog_admin(interaction: discord.Interaction) -> bool:
+    if not isinstance(interaction.user, discord.Member) or not bot.is_staff(interaction.user):
+        await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
+        return False
+    if PRODUCTS_ADMIN_CHANNEL_ID and interaction.channel_id != PRODUCTS_ADMIN_CHANNEL_ID:
+        await interaction.response.send_message(tr("en", "admin_channel_only"), ephemeral=True)
+        return False
+    if not PRODUCTS_ADMIN_CHANNEL_ID:
+        await interaction.response.send_message("Set PRODUCTS_ADMIN_CHANNEL_ID first.", ephemeral=True)
+        return False
+    return True
+
+
+@bot.tree.command(name="product_add", description="Add a product to the ZTech catalog")
+@app_commands.describe(category="Category key, e.g. services", name_ru="Product name in Russian", name_en="Product name in English")
+async def product_add(interaction: discord.Interaction, category: str, name_ru: str, name_en: str,
+                      description_ru: str = "", description_en: str = "") -> None:
+    if not await check_catalog_admin(interaction):
+        return
+    if not bot.db.get_category(category.lower()):
+        await interaction.response.send_message(tr("en", "category_missing"), ephemeral=True)
+        return
+    ok = bot.db.add_product(category.lower(), name_ru, name_en, description_ru, description_en)
+    await interaction.response.send_message(tr("en", "product_added") if ok else "A product with that name already exists.", ephemeral=True)
+
+
+@bot.tree.command(name="product_remove", description="Remove a product from the ZTech catalog")
+@app_commands.describe(category="Category key", exact_name="Exact Russian or English product name")
+async def product_remove(interaction: discord.Interaction, category: str, exact_name: str) -> None:
+    if not await check_catalog_admin(interaction):
+        return
+    ok = bot.db.remove_product(category.lower(), exact_name)
+    await interaction.response.send_message(tr("en", "product_removed") if ok else tr("en", "product_missing"), ephemeral=True)
+
+
+@bot.tree.command(name="category_add", description="Add a bilingual product category")
+@app_commands.describe(key="Short key, e.g. liveries", name_ru="Russian category name", name_en="English category name")
+async def category_add(interaction: discord.Interaction, key: str, name_ru: str, name_en: str) -> None:
+    if not await check_catalog_admin(interaction):
+        return
+    key = re.sub(r"[^a-z0-9_-]", "", key.lower())[:40]
+    if not key:
+        await interaction.response.send_message("Category key must contain English letters or numbers.", ephemeral=True)
+        return
+    ok = bot.db.add_category(key, name_ru, name_en)
+    await interaction.response.send_message(tr("en", "category_added") if ok else tr("en", "category_used"), ephemeral=True)
+
+
+@bot.tree.command(name="category_remove", description="Remove a product category")
+@app_commands.describe(key="Category key")
+async def category_remove(interaction: discord.Interaction, key: str) -> None:
+    if not await check_catalog_admin(interaction):
+        return
+    found, removed = bot.db.remove_category(key.lower())
+    if not found:
+        text = tr("en", "category_missing")
+    elif not removed:
+        text = tr("en", "category_in_use")
+    else:
+        text = tr("en", "category_removed")
+    await interaction.response.send_message(text, ephemeral=True)
+
+
+@bot.tree.command(name="catalog", description="Show the current ZTech product catalog")
+async def catalog(interaction: discord.Interaction) -> None:
+    if not await check_catalog_admin(interaction):
+        return
+    embed = make_embed("en", "ZTech Catalog", "Current categories and products")
+    for category in bot.db.list_categories():
+        products = bot.db.list_products(category["key"])
+        lines = [f"• {p['name_en']} / {p['name_ru']}" for p in products[:15]]
+        value = "\n".join(lines) if lines else "—"
+        if len(products) > 15:
+            value += f"\n…and {len(products) - 15} more"
+        embed.add_field(name=f"{category['key']} · {category['name_en']}", value=value[:1024], inline=False)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="close", description="Close this ZTech ticket")
+async def close_ticket(interaction: discord.Interaction) -> None:
+    row = await staff_and_ticket(interaction)
+    if row is None:
+        return
+    if row["status"] != "open":
+        await interaction.response.send_message("This ticket is not open.", ephemeral=True)
+        return
+    channel = interaction.channel
+    assert isinstance(channel, discord.TextChannel)
+    guild = interaction.guild
+    member = await bot.get_member(guild, int(row["user_id"])) if guild else None
+    if member:
+        overwrite = channel.overwrites_for(member)
+        overwrite.send_messages = False
+        overwrite.add_reactions = False
+        await channel.set_permissions(member, overwrite=overwrite, reason="ZTech ticket closed")
+    await channel.edit(name=f"closed-{int(row['ticket_no']):04d}")
+    bot.db.update_ticket_status(int(row["ticket_no"]), "closed")
+    lang = row["lang"]
+    await interaction.response.send_message(embed=make_embed(lang, tr(lang, "closed_title"), tr(lang, "ticket_closed_notice")))
+    user_embed = make_embed(lang, tr(lang, "closed_title"), tr(lang, "closed_text", number=f"{int(row['ticket_no']):04d}"))
+    await bot.notify_user(int(row["user_id"]), lang, user_embed)
+    bot.flows.pop(int(row["user_id"]), None)
+
+
+@bot.tree.command(name="delete", description="Delete this ZTech ticket channel")
+async def delete_ticket(interaction: discord.Interaction) -> None:
+    row = await staff_and_ticket(interaction)
+    if row is None:
+        return
+    channel = interaction.channel
+    assert isinstance(channel, discord.TextChannel)
+    bot.db.update_ticket_status(int(row["ticket_no"]), "deleted")
+    bot.flows.pop(int(row["user_id"]), None)
+    await interaction.response.send_message(tr(row["lang"], "command_deleted"), ephemeral=True)
+    await channel.delete(reason=f"ZTech ticket #{int(row['ticket_no']):04d} deleted by staff")
+
+
+@bot.tree.command(name="transcript", description="Create a text transcript of this ZTech ticket")
+async def transcript_ticket(interaction: discord.Interaction) -> None:
+    row = await staff_and_ticket(interaction)
+    if row is None:
+        return
+    channel = interaction.channel
+    assert isinstance(channel, discord.TextChannel)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    lines = [
+        f"ZTech ticket #{int(row['ticket_no']):04d}",
+        f"User ID: {row['user_id']}",
+        f"Type: {row['kind']}",
+        f"Status: {row['status']}",
+        f"Created: {row['created_at']}",
+        "=" * 72,
+        "",
+    ]
+    async for msg in channel.history(limit=None, oldest_first=True):
+        timestamp = msg.created_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        lines.append(f"[{timestamp}] {msg.author} (ID: {msg.author.id})")
+        if msg.content:
+            lines.append(msg.content)
+        for emb in msg.embeds:
+            if emb.title:
+                lines.append(f"[EMBED TITLE] {emb.title}")
+            if emb.description:
+                lines.append(f"[EMBED] {emb.description}")
+            for field in emb.fields:
+                lines.append(f"[FIELD] {field.name}: {field.value}")
+        for attachment in msg.attachments:
+            lines.append(f"[ATTACHMENT] {attachment.filename}: {attachment.url}")
+        lines.append("")
+    content = "\n".join(lines)
+    file = discord.File(io.BytesIO(content.encode("utf-8")), filename=f"ZTech-transcript-{int(row['ticket_no']):04d}.txt")
+    await interaction.followup.send(content=tr(row["lang"], "transcript_ready"), file=file, ephemeral=True)
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+    log.exception("Application command error", exc_info=error)
+    message = "Something went wrong. Check the bot logs or try again."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+async def main() -> None:
+    if not TOKEN:
+        raise RuntimeError("Set BOT_TOKEN (or DISCORD_BOT_TOKEN) in the host environment variables.")
+    if not GUILD_ID:
+        raise RuntimeError("Set GUILD_ID to your ZTech Discord server ID.")
+    if not TICKETS_CATEGORY_ID:
+        raise RuntimeError("Set TICKETS_CATEGORY_ID to the category where ticket channels should be created.")
+    if not STAFF_ROLE_ID:
+        raise RuntimeError("Set STAFF_ROLE_ID to your support staff role ID.")
+    async with bot:
+        await bot.start(TOKEN)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
