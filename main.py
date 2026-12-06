@@ -14,7 +14,7 @@ from typing import Any, Awaitable, Callable
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 # ============================================================
 # ZTech ModMail / Shop Support Bot
@@ -66,6 +66,7 @@ BRAND_COLOR = int(os.getenv("BRAND_COLOR", "0x913FB5"), 16)
 # "channel" = customer and staff chat directly in the private ticket channel.
 # "modmail" = relay customer DMs into the ticket and staff replies back to DMs.
 MESSAGE_MODE = os.getenv("MESSAGE_MODE", "channel").strip().lower()
+PRESENCE_ROTATION_SECONDS = 30.0
 if MESSAGE_MODE not in {"channel", "modmail"}:
     raise RuntimeError("MESSAGE_MODE must be either 'channel' or 'modmail'.")
 
@@ -547,6 +548,7 @@ class ZTechBot(commands.Bot):
         self.db = Database()
         self.flows: dict[int, DMFlow] = {}
         self._runtime_flags: set[str] = set()
+        self._presence_index = 0
 
     async def setup_hook(self) -> None:
         local_names = sorted(command.name for command in self.tree.get_commands())
@@ -573,6 +575,39 @@ class ZTechBot(commands.Bot):
     async def on_ready(self) -> None:
         log.info("ZTech bot ready as %s (%s)", self.user, self.user.id if self.user else "unknown")
         log.info("Ticket chat mode: %s | embed color: #%06X", MESSAGE_MODE, BRAND_COLOR)
+        if not self.rotate_presence.is_running():
+            self.rotate_presence.start()
+
+    @tasks.loop(seconds=PRESENCE_ROTATION_SECONDS)
+    async def rotate_presence(self) -> None:
+        # Discord displays the bot's configured avatar next to its name.
+        # Standard bot presence does not support a custom uploaded logo per activity.
+        activities = (
+            discord.Activity(
+                type=discord.ActivityType.watching,
+                name="Смотрит как выкачать продукты Digital Technologies",
+            ),
+            discord.Activity(
+                type=discord.ActivityType.playing,
+                name="Играет в укради товар у Digital Technologies",
+            ),
+            discord.Activity(
+                type=discord.ActivityType.competing,
+                name="Соревнуется в количестве ликнутых товаров",
+            ),
+        )
+        activity = activities[self._presence_index]
+        await self.change_presence(activity=activity, status=discord.Status.online)
+        log.info("Presence updated: %s | %s", activity.type.name, activity.name)
+        self._presence_index = (self._presence_index + 1) % len(activities)
+
+    @rotate_presence.before_loop
+    async def before_rotate_presence(self) -> None:
+        await self.wait_until_ready()
+
+    @rotate_presence.error
+    async def rotate_presence_error(self, error: BaseException) -> None:
+        log.exception("Presence rotation failed", exc_info=error)
 
     def get_staff_role(self, guild: discord.Guild) -> discord.Role | None:
         return guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
