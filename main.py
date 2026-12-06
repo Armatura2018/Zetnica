@@ -46,8 +46,27 @@ PRODUCTS_ADMIN_CHANNEL_ID = env_int("PRODUCTS_ADMIN_CHANNEL_ID")
 LOG_CHANNEL_ID = env_int("LOG_CHANNEL_ID")
 
 CUSTOM_EMOJI = os.getenv("CUSTOM_EMOJI", "💠").strip() or "💠"
+# DM reactions are opt-in. Avoid unnecessary reaction API calls and rate limits.
+REACT_TO_DMS = os.getenv("REACT_TO_DMS", "false").strip().lower() in {"1", "true", "yes", "on"}
 BRAND_LOGO_URL = os.getenv("BRAND_LOGO_URL", "").strip()
-BRAND_COLOR = int(os.getenv("BRAND_COLOR", "0x147D78"), 16)
+
+# Palette sampled from the supplied ZTech "Z" reference:
+# blue -> violet -> pink -> warm orange, on a lavender background.
+ZTECH_PALETTE = {
+    "blue": 0x315FE2,
+    "violet": 0x853DBB,
+    "pink": 0xE83F9D,
+    "orange": 0xFC9C61,
+    "lavender": 0x8384AB,
+    "outline": 0x32113F,
+}
+BRAND_COLOR = int(os.getenv("BRAND_COLOR", "0x913FB5"), 16)
+
+# "channel" = customer and staff chat directly in the private ticket channel.
+# "modmail" = relay customer DMs into the ticket and staff replies back to DMs.
+MESSAGE_MODE = os.getenv("MESSAGE_MODE", "channel").strip().lower()
+if MESSAGE_MODE not in {"channel", "modmail"}:
+    raise RuntimeError("MESSAGE_MODE must be either 'channel' or 'modmail'.")
 
 PARTNERSHIP_REQUIREMENTS = {
     "ru": os.getenv(
@@ -73,17 +92,17 @@ PARTNERSHIP_REQUIREMENTS = {
 TEXT: dict[str, dict[str, str]] = {
     "ru": {
         "welcome_title": "Добро пожаловать в ZTech Support",
-        "welcome": "Здравствуйте! Выберите язык общения, чтобы начать обращение.",
-        "choose_type_title": "Выберите тип обращения",
-        "choose_type": "Как мы можем вам помочь? Выберите подходящий вариант.",
+        "welcome": "Здравствуйте! Это служба поддержки ZTech. Мы поможем с вопросами по товарам, оформлением покупки, услугами и предложениями о сотрудничестве.\n\nСначала выберите язык общения — все дальнейшие шаги и ответы будут отображаться на выбранном языке.",
+        "choose_type_title": "Чем команда ZTech может вам помочь?",
+        "choose_type": "Выберите тему обращения в выпадающем меню ниже.\n\n**Вопрос по товару** — характеристики, совместимость, наличие или помощь с выбором.\n**Покупка товара** — переход к каталогу и выбор нужной позиции.\n**Партнёрство** — предложения о сотрудничестве с ZTech.\n**Другое** — любые вопросы, которые не подходят под перечисленные категории.\n\nПосле выбора мы покажем следующие шаги и создадим обращение в соответствующем разделе поддержки.",
         "question": "Вопрос по товару",
         "purchase": "Покупка товара",
         "partnership": "Партнёрство",
         "other": "Другое",
         "choose_category_title": "Категория товара",
-        "choose_category": "Выберите категорию, которая вас интересует.",
+        "choose_category": "Выберите раздел каталога, в котором находится нужный товар. После этого откроется список доступных позиций. Если подходящего товара пока нет, вернитесь назад или обратитесь к нашей команде через раздел «Другое».",
         "choose_product_title": "Выберите товар",
-        "choose_product": "Выберите нужный товар из списка.",
+        "choose_product": "Ниже отображаются товары выбранной категории. Выберите конкретную позицию, чтобы продолжить оформление обращения. Для услуг бот дополнительно попросит описать ваш заказ, чтобы команда сразу поняла, что именно требуется.",
         "no_products": "В этой категории пока нет доступных товаров. Вернитесь назад или напишите нам позже.",
         "back": "Назад",
         "prev": "Предыдущая",
@@ -99,11 +118,11 @@ TEXT: dict[str, dict[str, str]] = {
         "service_modal_label": "Опишите, что вы хотите заказать",
         "submit_placeholder": "Введите подробности здесь...",
         "pending_title": "Заявка отправлена",
-        "pending_text": "Ваша заявка создана и передана команде ZTech на рассмотрение. Мы сообщим вам результат в этом личном сообщении.",
+        "pending_text": "Ваша заявка успешно зарегистрирована и передана ответственным сотрудникам ZTech. Сейчас она ожидает проверки. Команда изучит предоставленную информацию и примет решение — после этого вы получите уведомление в личных сообщениях.\n\nПожалуйста, не отправляйте повторную заявку по тому же вопросу: это может замедлить рассмотрение.",
         "created_title": "Ваше обращение открыто",
-        "created_text": "Тикет **#{number}** создан. Откройте его по кнопке ниже. Представитель ZTech ответит вам в этом диалоге.",
+        "created_text": "Ваше обращение зарегистрировано под номером **#{number}**. Для продолжения нажмите кнопку **«Открыть тикет»** ниже — она перенесёт вас в приватный канал поддержки на сервере ZTech.\n\nВ канале вы сможете общаться с представителями магазина, уточнять детали и прикреплять необходимые материалы. Пожалуйста, отправляйте дальнейшие сообщения непосредственно в созданный канал тикета.",
         "ticket_title": "Тикет создан",
-        "ticket_wait": "{mention}\nВаше обращение зарегистрировано. Пожалуйста, ожидайте ответа нашего представителя.",
+        "ticket_wait": "{mention}\n**Ваше обращение принято в работу.**\n\nКоманда ZTech получила информацию о запросе. Пожалуйста, дождитесь ответа представителя в этом канале. Чтобы ускорить рассмотрение, сохраняйте переписку по теме обращения в одном тикете и прикладывайте дополнительные сведения здесь же.",
         "ticket_question": "Вопрос клиента",
         "ticket_product": "Товар",
         "ticket_request": "Описание запроса",
@@ -120,7 +139,7 @@ TEXT: dict[str, dict[str, str]] = {
         "staff_message_footer": "Ответ представителя ZTech",
         "flow_expired": "Сессия меню истекла. Напишите боту ещё раз, чтобы начать новое обращение.",
         "server_required": "Чтобы открыть тикет, сначала вступите на сервер ZTech.",
-        "already_open": "У вас уже есть открытый тикет. Продолжайте писать сюда — сообщение будет передано нашей команде.",
+        "already_open": "У вас уже есть активный тикет. Чтобы не разделять переписку на несколько обращений, продолжайте общение в существующем канале тикета. Ссылка на него находится в сообщении о создании обращения.",
         "pending_exists": "Ваша заявка уже находится на рассмотрении команды ZTech.",
         "staff_only": "Эта кнопка доступна только сотрудникам ZTech.",
         "ticket_not_found": "Эта команда работает только внутри тикета ZTech.",
@@ -154,17 +173,17 @@ TEXT: dict[str, dict[str, str]] = {
     },
     "en": {
         "welcome_title": "Welcome to ZTech Support",
-        "welcome": "Hello! Choose your preferred language to start a support request.",
-        "choose_type_title": "Choose a request type",
-        "choose_type": "How can we help you? Please select an option.",
+        "welcome": "Welcome to ZTech Customer Support. We can help with product questions, purchases, services and partnership proposals.\n\nChoose your preferred language first — the following steps and support messages will use that language.",
+        "choose_type_title": "How can the ZTech team help you?",
+        "choose_type": "Choose the topic of your request from the dropdown below.\n\n**Product question** — specifications, compatibility, availability or help choosing an item.\n**Purchase a product** — browse the catalog and select the item you need.\n**Partnership** — proposals for working with ZTech.\n**Other** — anything that does not fit the categories above.\n\nOnce you choose an option, we will guide you through the next steps and create the appropriate support ticket.",
         "question": "Product question",
         "purchase": "Purchase a product",
         "partnership": "Partnership",
         "other": "Other",
         "choose_category_title": "Product category",
-        "choose_category": "Choose the category you are interested in.",
+        "choose_category": "Select the catalog section that contains the product you need. A list of available items will appear next. If you cannot find a suitable item, go back or contact our team through the Other section.",
         "choose_product_title": "Choose a product",
-        "choose_product": "Select the product you need.",
+        "choose_product": "The products in your selected category are listed below. Choose an item to continue. For services, we will also ask you to describe the order so that our team understands exactly what you need.",
         "no_products": "There are no products in this category yet. Go back or contact us later.",
         "back": "Back",
         "prev": "Previous",
@@ -180,11 +199,11 @@ TEXT: dict[str, dict[str, str]] = {
         "service_modal_label": "Describe what you would like to order",
         "submit_placeholder": "Enter the details here...",
         "pending_title": "Application submitted",
-        "pending_text": "Your application has been sent to the ZTech team for review. We will notify you in this direct message.",
+        "pending_text": "Your application has been registered and sent to the responsible ZTech team members for review. It is now waiting for a decision. We will notify you in this direct message once the team has reviewed the information.\n\nPlease avoid submitting the same application more than once, as duplicate requests may slow down the review process.",
         "created_title": "Your request is open",
-        "created_text": "Ticket **#{number}** has been created. Use the button below to open it. A ZTech representative will reply there.",
+        "created_text": "Your request has been registered as **ticket #{number}**. Press **Open ticket** below to enter your private support channel on the ZTech server.\n\nYou can communicate with the shop team, clarify details and attach relevant files in that channel. Please send any further messages directly in the ticket channel.",
         "ticket_title": "Ticket created",
-        "ticket_wait": "{mention}\nYour request has been registered. Please wait for a member of our team to respond.",
+        "ticket_wait": "{mention}\n**Your request has been received.**\n\nThe ZTech team has the information you submitted. Please wait for a representative to respond in this channel. To keep the conversation clear, please keep all updates about this request in the same ticket and attach any relevant details here.",
         "ticket_question": "Customer question",
         "ticket_product": "Product",
         "ticket_request": "Request details",
@@ -201,7 +220,7 @@ TEXT: dict[str, dict[str, str]] = {
         "staff_message_footer": "ZTech representative reply",
         "flow_expired": "This menu session has expired. DM the bot again to start a new request.",
         "server_required": "Please join the ZTech server before opening a ticket.",
-        "already_open": "You already have an open ticket. Continue messaging here and your message will be forwarded to our team.",
+        "already_open": "You already have an active ticket. To keep the conversation in one place, please continue in your existing ticket channel. The ticket link is in the message you received when it was created.",
         "pending_exists": "Your application is already being reviewed by the ZTech team.",
         "staff_only": "This button is available to ZTech staff only.",
         "ticket_not_found": "This command can only be used inside a ZTech ticket.",
@@ -487,23 +506,33 @@ class ZTechBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         self.db = Database()
         self.flows: dict[int, DMFlow] = {}
+        self._runtime_flags: set[str] = set()
 
     async def setup_hook(self) -> None:
+        local_names = sorted(command.name for command in self.tree.get_commands())
+        log.info("Application commands loaded locally (%s): %s", len(local_names), ", ".join(local_names) or "none")
         if GUILD_ID:
             guild_obj = discord.Object(id=GUILD_ID)
+            # Commands are declared globally in this module and copied into the
+            # configured support server for near-instant guild command updates.
             self.tree.copy_global_to(guild=guild_obj)
-            await self.tree.sync(guild=guild_obj)
-            log.info("Slash commands synced to guild %s", GUILD_ID)
+            synced = await self.tree.sync(guild=guild_obj)
+            synced_names = sorted(command.name for command in synced)
+            log.info(
+                "Slash commands synced to guild %s (%s): %s",
+                GUILD_ID, len(synced_names), ", ".join(synced_names) or "none",
+            )
         else:
-            await self.tree.sync()
-            log.warning("GUILD_ID is empty: commands were synced globally")
-        # Re-register the staff approval buttons for any applications that were
-        # still waiting when the process restarted.
+            synced = await self.tree.sync()
+            synced_names = sorted(command.name for command in synced)
+            log.warning("GUILD_ID is empty; global commands synced (%s): %s", len(synced_names), ", ".join(synced_names))
+        # Re-register the staff approval buttons for applications still waiting after a restart.
         for row in self.db.pending_tickets():
             self.add_view(ApprovalView(int(row["ticket_no"]), int(row["user_id"]), row["lang"]))
 
     async def on_ready(self) -> None:
         log.info("ZTech bot ready as %s (%s)", self.user, self.user.id if self.user else "unknown")
+        log.info("Ticket chat mode: %s | embed color: #%06X", MESSAGE_MODE, BRAND_COLOR)
 
     def get_staff_role(self, guild: discord.Guild) -> discord.Role | None:
         return guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
@@ -588,23 +617,83 @@ class ZTechBot(commands.Bot):
         if message.author.bot:
             return
 
-        # DM from a customer: react, open the wizard, or relay into the active ModMail ticket.
+        # Customer DM: validate the saved ticket channel before treating the ticket as open.
         if isinstance(message.channel, discord.DMChannel):
-            try:
-                emoji = discord.PartialEmoji.from_str(CUSTOM_EMOJI)
-                await message.add_reaction(emoji)
-            except (discord.HTTPException, ValueError, TypeError):
-                # Custom emoji can be unavailable in DMs; a standard reaction is a safe fallback.
-                try:
-                    await message.add_reaction("💠")
-                except discord.HTTPException:
-                    pass
-
             active = self.db.latest_ticket_for_user(message.author.id, ("open",))
             if active:
-                await self.relay_to_ticket(active, message)
+                try:
+                    # Fetch from the API rather than trusting a possibly stale cache entry.
+                    channel = await self.fetch_channel(int(active["channel_id"]))
+                except discord.NotFound:
+                    # The channel was deleted manually. Mark the database row stale so
+                    # the customer can start a fresh request instead of being trapped.
+                    self.db.update_ticket_status(int(active["ticket_no"]), "closed")
+                    log.info("Ticket #%04d channel %s no longer exists; marked closed", active["ticket_no"], active["channel_id"])
+                    active = None
+                except discord.Forbidden:
+                    log.warning("Cannot verify ticket channel %s (missing access); leaving ticket status unchanged", active["channel_id"])
+                    try:
+                        await message.author.send(
+                            "Не могу проверить доступ к вашему тикету. Обратитесь к команде ZTech. / "
+                            "I cannot verify access to your ticket. Please contact the ZTech team."
+                        )
+                    except discord.HTTPException:
+                        pass
+                    return
+                except discord.HTTPException:
+                    log.exception("Could not verify ticket channel %s", active["channel_id"])
+                    return
+
+            # Reactions are disabled by default. If explicitly enabled, make one attempt
+            # only; never send a fallback reaction after a 429 or invalid custom emoji.
+            if REACT_TO_DMS:
+                try:
+                    emoji = discord.PartialEmoji.from_str(CUSTOM_EMOJI)
+                    await message.add_reaction(emoji)
+                except (discord.HTTPException, ValueError, TypeError) as exc:
+                    log.warning("Could not add configured DM reaction (%s); continuing without reaction", exc)
+
+            if active:
+                if MESSAGE_MODE == "modmail":
+                    await self.relay_to_ticket(active, message)
+                else:
+                    # In channel mode, do not copy DMs into the ticket. The customer
+                    # and staff communicate directly in the private Discord channel.
+                    reminder_key = f"ztech_channel_reminder:{message.author.id}"
+                    if reminder_key not in self._runtime_flags:
+                        self._runtime_flags.add(reminder_key)
+                        channel = channel if isinstance(channel, discord.TextChannel) else None
+                        if isinstance(channel, discord.TextChannel):
+                            lang = active["lang"]
+                            reminder = make_embed(
+                                lang,
+                                "Продолжите в канале тикета" if lang == "ru" else "Continue in your ticket",
+                                ("Ваш тикет уже открыт. Чтобы сообщения не дублировались, отправляйте дальнейшие ответы непосредственно в приватном канале тикета на сервере ZTech." if lang == "ru" else "Your ticket is already open. To avoid duplicated messages, please send further replies directly in your private ticket channel on the ZTech server."),
+                                footer_text="ZTech Customer Care",
+                                color=ZTECH_PALETTE["lavender"],
+                            )
+                            try:
+                                await message.author.send(
+                                    embed=reminder,
+                                    view=TicketLinkView(channel.jump_url, tr(lang, "open_ticket")),
+                                )
+                            except discord.Forbidden:
+                                pass
                 return
             pending = self.db.latest_ticket_for_user(message.author.id, ("pending",))
+            if pending:
+                try:
+                    await self.fetch_channel(int(pending["channel_id"]))
+                except discord.NotFound:
+                    self.db.update_ticket_status(int(pending["ticket_no"]), "closed")
+                    log.info("Pending ticket #%04d channel was deleted; marked closed", pending["ticket_no"])
+                    pending = None
+                except discord.Forbidden:
+                    log.warning("Cannot verify pending ticket channel %s", pending["channel_id"])
+                    pending = None
+                except discord.HTTPException:
+                    log.exception("Could not verify pending ticket channel %s", pending["channel_id"])
+                    return
             if pending:
                 lang = pending["lang"]
                 embed = make_embed(lang, tr(lang, "pending_title"), tr(lang, "pending_exists"))
@@ -630,7 +719,7 @@ class ZTechBot(commands.Bot):
         # Staff message in an open ticket: deliver it to the customer's DM.
         if isinstance(message.channel, discord.TextChannel):
             ticket = self.db.ticket_by_channel(message.channel.id)
-            if ticket and ticket["status"] == "open":
+            if ticket and ticket["status"] == "open" and MESSAGE_MODE == "modmail":
                 member = message.author if isinstance(message.author, discord.Member) else None
                 if member and self.is_staff(member):
                     await self.relay_to_user(ticket, message)
@@ -661,9 +750,10 @@ class DMFlow:
         try:
             dm = self.user.dm_channel or await self.user.create_dm()
             embed = make_embed(
-                "en", "ZTech Support",
-                "Выберите язык общения / Choose your preferred language.",
-                footer_text="ZTech Customer Care",
+                "en", "Welcome to ZTech Customer Care",
+                "**Добро пожаловать!**\nВыберите язык общения, чтобы открыть меню поддержки и магазина.\n\n**Welcome!**\nSelect your preferred language to open the support and shop menu.\n\nПосле выбора языка вы сможете задать вопрос о товаре, оформить покупку, отправить предложение о партнёрстве или обратиться по другому вопросу.\n\nAfter selecting a language, you can ask about a product, start a purchase request, submit a partnership proposal or contact us about anything else.",
+                footer_text="ZTech Customer Care · Support & Shop",
+                color=ZTECH_PALETTE["blue"],
             )
             self.message = await dm.send(embed=embed, view=LanguageView(self))
         except discord.Forbidden:
@@ -681,7 +771,10 @@ class DMFlow:
                 self.message = interaction.message
 
     async def show_main(self, interaction: discord.Interaction) -> None:
-        embed = make_embed(self.lang, tr(self.lang, "choose_type_title"), tr(self.lang, "choose_type"))
+        embed = make_embed(
+            self.lang, tr(self.lang, "choose_type_title"), tr(self.lang, "choose_type"),
+            color=ZTECH_PALETTE["violet"],
+        )
         await self.edit_from_interaction(interaction, embed, MainCategoryView(self))
 
     async def show_product_categories(self, interaction: discord.Interaction) -> None:
@@ -690,7 +783,10 @@ class DMFlow:
             embed = make_embed(self.lang, tr(self.lang, "choose_category_title"), tr(self.lang, "no_products"))
             await self.edit_from_interaction(interaction, embed, BackToMainView(self))
             return
-        embed = make_embed(self.lang, tr(self.lang, "choose_category_title"), tr(self.lang, "choose_category"))
+        embed = make_embed(
+            self.lang, tr(self.lang, "choose_category_title"), tr(self.lang, "choose_category"),
+            color=ZTECH_PALETTE["orange"],
+        )
         await self.edit_from_interaction(interaction, embed, CategoryMenuView(self, cats))
 
     async def show_products(self, interaction: discord.Interaction, category_key: str, page: int = 0) -> None:
@@ -711,6 +807,7 @@ class DMFlow:
             self.lang,
             tr(self.lang, "choose_product_title"),
             f"**{name}**\n{tr(self.lang, 'choose_product')}\n\n*{page + 1}/{total_pages}*",
+            color=ZTECH_PALETTE["pink"],
         )
         await self.edit_from_interaction(interaction, embed, ProductMenuView(self, category_key, products, page, total_pages))
 
@@ -832,7 +929,18 @@ class DMFlow:
             embed=embed,
             allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
         )
-        dm_embed = make_embed(self.lang, tr(self.lang, "created_title"), tr(self.lang, "created_text", number=f"{number:04d}"))
+        created_text = tr(self.lang, "created_text", number=f"{number:04d}")
+        if MESSAGE_MODE == "modmail":
+            created_text = (
+                f"Ваше обращение **#{number:04d}** создано. Откройте тикет по кнопке ниже. "
+                "После этого продолжайте переписку с командой ZTech в личных сообщениях боту — "
+                "сообщения будут доставляться в тикет автоматически."
+                if self.lang == "ru" else
+                f"Your request **#{number:04d}** has been created. Open the ticket using the button below. "
+                "After that, continue messaging the ZTech team in the bot's DMs — "
+                "your messages will be relayed to the ticket automatically."
+            )
+        dm_embed = make_embed(self.lang, tr(self.lang, "created_title"), created_text)
         await self.set_panel(dm_embed, TicketLinkView(channel.jump_url, tr(self.lang, "open_ticket")))
 
     @staticmethod
@@ -878,34 +986,68 @@ class ActionButton(discord.ui.Button):
         await self.action(interaction)
 
 
+class MainCategorySelect(discord.ui.Select):
+    """The primary request type is selected from one dropdown, not four buttons."""
+
+    def __init__(self, flow: DMFlow) -> None:
+        self.flow = flow
+        options = [
+            discord.SelectOption(
+                label=tr(flow.lang, "question"),
+                value="question",
+                description=("Уточнить характеристики, наличие или совместимость" if flow.lang == "ru" else "Ask about specifications, availability or compatibility"),
+                emoji="❓",
+            ),
+            discord.SelectOption(
+                label=tr(flow.lang, "purchase"),
+                value="purchase",
+                description=("Открыть каталог и выбрать нужный товар" if flow.lang == "ru" else "Browse the catalog and choose an item"),
+                emoji="🛒",
+            ),
+            discord.SelectOption(
+                label=tr(flow.lang, "partnership"),
+                value="partnership",
+                description=("Отправить предложение о сотрудничестве" if flow.lang == "ru" else "Submit a cooperation proposal"),
+                emoji="🤝",
+            ),
+            discord.SelectOption(
+                label=tr(flow.lang, "other"),
+                value="other",
+                description=("Задать вопрос по любой другой теме" if flow.lang == "ru" else "Ask about anything else"),
+                emoji="💬",
+            ),
+        ]
+        super().__init__(
+            placeholder=("Выберите тип обращения..." if flow.lang == "ru" else "Select a request type..."),
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        self.flow.touch()
+        selected = self.values[0]
+        if selected == "question":
+            await interaction.response.send_modal(RequestModal(self.flow, "question"))
+        elif selected == "purchase":
+            await self.flow.show_product_categories(interaction)
+        elif selected == "partnership":
+            text = PARTNERSHIP_REQUIREMENTS[self.flow.lang]
+            embed = make_embed(
+                self.flow.lang,
+                tr(self.flow.lang, "partnership"),
+                text + ("\n\n**Следующий шаг:** нажмите кнопку ниже и заполните заявку настолько подробно, насколько возможно. Это поможет команде быстрее оценить предложение." if self.flow.lang == "ru" else "\n\n**Next step:** press the button below and complete the application with as much detail as possible. This helps the team review your proposal more efficiently."),
+                color=ZTECH_PALETTE["pink"],
+            )
+            await self.flow.edit_from_interaction(interaction, embed, PartnershipInfoView(self.flow))
+        elif selected == "other":
+            await interaction.response.send_modal(RequestModal(self.flow, "other"))
+
+
 class MainCategoryView(discord.ui.View):
     def __init__(self, flow: DMFlow) -> None:
         super().__init__(timeout=900)
-        self.flow = flow
-        self.add_item(ActionButton(label=tr(flow.lang, "question"), style=discord.ButtonStyle.primary,
-                                   action=self.question, row=0))
-        self.add_item(ActionButton(label=tr(flow.lang, "purchase"), style=discord.ButtonStyle.success,
-                                   action=self.purchase, row=0))
-        self.add_item(ActionButton(label=tr(flow.lang, "partnership"), style=discord.ButtonStyle.secondary,
-                                   action=self.partnership, row=1))
-        self.add_item(ActionButton(label=tr(flow.lang, "other"), style=discord.ButtonStyle.secondary,
-                                   action=self.other, row=1))
-
-    async def question(self, interaction: discord.Interaction) -> None:
-        self.flow.touch()
-        await interaction.response.send_modal(RequestModal(self.flow, "question"))
-
-    async def purchase(self, interaction: discord.Interaction) -> None:
-        await self.flow.show_product_categories(interaction)
-
-    async def partnership(self, interaction: discord.Interaction) -> None:
-        text = PARTNERSHIP_REQUIREMENTS[self.flow.lang]
-        embed = make_embed(self.flow.lang, tr(self.flow.lang, "partnership"), text)
-        await self.flow.edit_from_interaction(interaction, embed, PartnershipInfoView(self.flow))
-
-    async def other(self, interaction: discord.Interaction) -> None:
-        self.flow.touch()
-        await interaction.response.send_modal(RequestModal(self.flow, "other"))
+        self.add_item(MainCategorySelect(flow))
 
 
 class PartnershipInfoView(discord.ui.View):
@@ -1162,6 +1304,15 @@ async def check_catalog_admin(interaction: discord.Interaction) -> bool:
         await interaction.response.send_message("Set PRODUCTS_ADMIN_CHANNEL_ID first.", ephemeral=True)
         return False
     return True
+
+
+@bot.tree.command(name="ztech_ping", description="Check whether ZTech support bot commands are available")
+async def ztech_ping(interaction: discord.Interaction) -> None:
+    command_names = sorted(command.name for command in bot.tree.get_commands())
+    await interaction.response.send_message(
+        "ZTech Support Bot is online. Registered commands: " + ", ".join(command_names),
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="product_add", description="Add a product to the ZTech catalog")
