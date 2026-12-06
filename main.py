@@ -1568,21 +1568,61 @@ async def delete_ticket(interaction: discord.Interaction) -> None:
     row = await staff_and_ticket(interaction)
     if row is None:
         return
+
     # A rejected application is already terminal and has never been opened for the customer.
     if row["status"] not in {"closed", "declined"}:
-        await interaction.response.send_message(tr(row["lang"], "delete_requires_close"), ephemeral=True)
+        await interaction.response.send_message(
+            tr(row["lang"], "delete_requires_close"), ephemeral=True
+        )
         return
+
     channel = interaction.channel
-    assert isinstance(channel, discord.TextChannel)
-    await interaction.response.send_message(tr(row["lang"], "delete_wait"), ephemeral=True)
+    if not isinstance(channel, discord.TextChannel):
+        await interaction.response.send_message(
+            tr(row["lang"], "ticket_not_found"), ephemeral=True
+        )
+        return
+
+    ticket_no = int(row["ticket_no"])
+    user_id = int(row["user_id"])
+
+    # Discord requires the initial interaction response within ~3 seconds.
+    # Acknowledge it BEFORE the deliberate 3-second deletion delay. Do not call
+    # interaction.response.send_message() again after the wait: that would try
+    # to acknowledge the same interaction twice / after its token has expired
+    # and can produce 404 Unknown interaction (10062).
+    await interaction.response.send_message(
+        tr(row["lang"], "delete_wait"), ephemeral=True
+    )
+
     await asyncio.sleep(3)
     try:
-        await channel.delete(reason=f"ZTech ticket #{int(row['ticket_no']):04d} deleted by staff")
-    except discord.HTTPException:
-        log.exception("Could not delete ZTech ticket #%04d", row["ticket_no"])
+        await channel.delete(reason=f"ZTech ticket #{ticket_no:04d} deleted by staff")
+    except discord.NotFound:
+        # The channel is already gone; keep the persistent ticket record in sync.
+        log.info("Ticket channel for #%04d was already deleted", ticket_no)
+    except discord.Forbidden:
+        log.exception("Missing permissions to delete ZTech ticket #%04d", ticket_no)
+        try:
+            await interaction.edit_original_response(
+                content="Не удалось удалить канал: проверьте право бота Manage Channels."
+            )
+        except discord.HTTPException:
+            log.warning("Could not update the ephemeral delete status for ticket #%04d", ticket_no)
         return
-    bot.db.update_ticket_status(int(row["ticket_no"]), "deleted")
-    bot.flows.pop(int(row["user_id"]), None)
+    except discord.HTTPException:
+        log.exception("Could not delete ZTech ticket #%04d", ticket_no)
+        try:
+            await interaction.edit_original_response(
+                content="Не удалось удалить тикет из-за ошибки Discord API. Проверьте логи бота."
+            )
+        except discord.HTTPException:
+            log.warning("Could not update the ephemeral delete status for ticket #%04d", ticket_no)
+        return
+
+    bot.db.update_ticket_status(ticket_no, "deleted")
+    bot.flows.pop(user_id, None)
+    log.info("ZTech ticket #%04d deleted", ticket_no)
 
 
 @bot.tree.command(name="transcript", description="Create a text transcript of this ZTech ticket")
