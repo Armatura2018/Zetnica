@@ -46,8 +46,9 @@ PRODUCTS_ADMIN_CHANNEL_ID = env_int("PRODUCTS_ADMIN_CHANNEL_ID")
 LOG_CHANNEL_ID = env_int("LOG_CHANNEL_ID")
 
 CUSTOM_EMOJI = os.getenv("CUSTOM_EMOJI", "💠").strip() or "💠"
-# DM reactions are opt-in. Avoid unnecessary reaction API calls and rate limits.
-REACT_TO_DMS = os.getenv("REACT_TO_DMS", "false").strip().lower() in {"1", "true", "yes", "on"}
+# Automatic DM reactions are intentionally disabled. Customer messages should
+# start or continue the support flow, not trigger reaction API requests.
+REACT_TO_DMS = False
 BRAND_LOGO_URL = os.getenv("BRAND_LOGO_URL", "").strip()
 
 # Palette sampled from the supplied ZTech "Z" reference:
@@ -644,14 +645,7 @@ class ZTechBot(commands.Bot):
                     log.exception("Could not verify ticket channel %s", active["channel_id"])
                     return
 
-            # Reactions are disabled by default. If explicitly enabled, make one attempt
-            # only; never send a fallback reaction after a 429 or invalid custom emoji.
-            if REACT_TO_DMS:
-                try:
-                    emoji = discord.PartialEmoji.from_str(CUSTOM_EMOJI)
-                    await message.add_reaction(emoji)
-                except (discord.HTTPException, ValueError, TypeError) as exc:
-                    log.warning("Could not add configured DM reaction (%s); continuing without reaction", exc)
+            # No automatic reactions: an incoming DM is handled by the support flow.
 
             if active:
                 if MESSAGE_MODE == "modmail":
@@ -706,13 +700,13 @@ class ZTechBot(commands.Bot):
                     except discord.HTTPException:
                         pass
                 return
+            # There is no live or pending ticket. Always restart the wizard.
+            # Reuse the previous DM panel when possible so the user sees the language
+            # selector again instead of getting stuck on an old completed-ticket screen.
             flow = self.flows.get(message.author.id)
-            if flow and flow.message and (time.monotonic() - flow.last_activity) < 900:
-                return
-            if flow:
-                self.flows.pop(message.author.id, None)
-            flow = DMFlow(self, message.author)
-            self.flows[message.author.id] = flow
+            if flow is None:
+                flow = DMFlow(self, message.author)
+                self.flows[message.author.id] = flow
             await flow.start()
             return
 
@@ -747,14 +741,30 @@ class DMFlow:
         self.last_activity = time.monotonic()
 
     async def start(self) -> None:
+        # Starting the flow always resets the wizard to language selection. If the
+        # previous panel still exists, edit it instead of sending another message.
+        self.lang = "en"
+        self.selected_category = ""
+        self.touch()
+        embed = make_embed(
+            "en", "Welcome to ZTech Customer Care",
+            "**Добро пожаловать!**\nВыберите язык общения, чтобы открыть меню поддержки и магазина.\n\n**Welcome!**\nSelect your preferred language to open the support and shop menu.\n\nПосле выбора языка вы сможете задать вопрос о товаре, оформить покупку, отправить предложение о партнёрстве или обратиться по другому вопросу.\n\nAfter selecting a language, you can ask about a product, start a purchase request, submit a partnership proposal or contact us about anything else.",
+            footer_text="ZTech Customer Care · Support & Shop",
+            color=ZTECH_PALETTE["blue"],
+        )
+        if self.message is not None:
+            try:
+                await self.message.edit(embed=embed, view=LanguageView(self))
+                return
+            except discord.NotFound:
+                self.message = None
+            except discord.Forbidden:
+                self.message = None
+            except discord.HTTPException:
+                log.exception("Could not reset the existing language panel for user %s", self.user.id)
+                self.message = None
         try:
             dm = self.user.dm_channel or await self.user.create_dm()
-            embed = make_embed(
-                "en", "Welcome to ZTech Customer Care",
-                "**Добро пожаловать!**\nВыберите язык общения, чтобы открыть меню поддержки и магазина.\n\n**Welcome!**\nSelect your preferred language to open the support and shop menu.\n\nПосле выбора языка вы сможете задать вопрос о товаре, оформить покупку, отправить предложение о партнёрстве или обратиться по другому вопросу.\n\nAfter selecting a language, you can ask about a product, start a purchase request, submit a partnership proposal or contact us about anything else.",
-                footer_text="ZTech Customer Care · Support & Shop",
-                color=ZTECH_PALETTE["blue"],
-            )
             self.message = await dm.send(embed=embed, view=LanguageView(self))
         except discord.Forbidden:
             log.info("User %s has DMs disabled", self.user.id)
@@ -942,6 +952,9 @@ class DMFlow:
             )
         dm_embed = make_embed(self.lang, tr(self.lang, "created_title"), created_text)
         await self.set_panel(dm_embed, TicketLinkView(channel.jump_url, tr(self.lang, "open_ticket")))
+        # The wizard is complete. A later DM after /close or manual channel deletion
+        # must start a fresh language-selection flow.
+        bot.flows.pop(self.user.id, None)
 
     @staticmethod
     def channel_base(kind: str, category_key: str, product_name: str) -> str:
@@ -1256,6 +1269,7 @@ class ApprovalView(discord.ui.View):
         )
         accepted = make_embed(self.lang, tr(self.lang, "accepted_title"), tr(self.lang, "accepted_text"))
         await bot.notify_user(self.user_id, self.lang, accepted, channel)
+        bot.flows.pop(self.user_id, None)
         await interaction.followup.send(tr(self.lang, "approved_staff"), ephemeral=True)
 
     async def reject(self, interaction: discord.Interaction) -> None:
