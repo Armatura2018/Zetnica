@@ -405,17 +405,36 @@ class Database:
                 )
 
     def next_ticket_number(self) -> int:
+        """Reserve one globally unique sequence number for every ticket type.
+
+        The prefix (question/other/service/etc.) never changes the counter.
+        Reconcile the counter with existing ticket rows so an older or missing
+        counter record cannot accidentally restart numbering at 0001.
+        """
         conn = self.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT next_value FROM counters WHERE name='ticket'").fetchone()
+            max_existing = conn.execute(
+                "SELECT COALESCE(MAX(ticket_no), 0) AS max_no FROM tickets"
+            ).fetchone()
+            next_from_tickets = int(max_existing["max_no"]) + 1
+
             if row is None:
-                number = 1
-                conn.execute("INSERT INTO counters(name, next_value) VALUES('ticket', 2)")
+                number = next_from_tickets
+                conn.execute(
+                    "INSERT INTO counters(name, next_value) VALUES('ticket', ?)",
+                    (number + 1,),
+                )
             else:
-                number = int(row["next_value"])
-                conn.execute("UPDATE counters SET next_value=? WHERE name='ticket'", (number + 1,))
+                # One shared sequence for question, other, partnership and all purchases.
+                number = max(int(row["next_value"]), next_from_tickets)
+                conn.execute(
+                    "UPDATE counters SET next_value=? WHERE name='ticket'",
+                    (number + 1,),
+                )
             conn.commit()
+            log.info("Reserved global ticket number #%04d", number)
             return number
         except Exception:
             conn.rollback()
@@ -992,7 +1011,9 @@ class DMFlow:
         """Return the requested English ticket prefix, based on the actual request type."""
         if kind == "partnership":
             return "partnership"
-        if kind in {"other", "question"}:
+        if kind == "question":
+            return "question"
+        if kind == "other":
             return "other"
         if kind == "purchase":
             if category_key == "services":
