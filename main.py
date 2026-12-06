@@ -156,6 +156,16 @@ TEXT: dict[str, dict[str, str]] = {
         "category_in_use": "Нельзя удалить стандартную категорию, пока в ней есть товары. Сначала удалите товары.",
         "command_closed": "Тикет закрыт.",
         "command_deleted": "Тикет удалён.",
+        "close_confirm_title": "Подтверждение закрытия тикета",
+        "close_confirm_text": "Вы действительно хотите закрыть тикет **#{number}**? После закрытия клиент больше не сможет отправлять сообщения в этот канал. Удалить тикет можно будет отдельной командой **/delete**.",
+        "close_cancelled": "Закрытие тикета отменено.",
+        "close_not_open": "Сначала тикет должен быть открыт. Команда /close применяется только к открытым тикетам.",
+        "delete_requires_close": "Сначала закройте тикет командой /close. Удалить можно только закрытый тикет.",
+        "delete_wait": "Тикет будет удалён через 3 секунды…",
+        "open_requires_closed": "Открыть можно только закрытый тикет. Удалённые и отклонённые заявки повторно открыть нельзя.",
+        "command_opened": "Тикет снова открыт. Клиенту восстановлен доступ к каналу.",
+        "reopened_title": "Тикет снова открыт",
+        "reopened_text": "Ваш тикет **#{number}** снова открыт. Вы можете продолжить общение с командой ZTech в канале по кнопке ниже.",
         "transcript_ready": "Транскрипт подготовлен.",
         "ticket_closed_notice": "Тикет закрыт представителем ZTech.",
         "application_review": "Новая заявка ожидает решения команды ZTech.",
@@ -237,6 +247,16 @@ TEXT: dict[str, dict[str, str]] = {
         "category_in_use": "Remove the products in this category before deleting it.",
         "command_closed": "Ticket closed.",
         "command_deleted": "Ticket deleted.",
+        "close_confirm_title": "Confirm ticket closure",
+        "close_confirm_text": "Are you sure you want to close ticket **#{number}**? Once closed, the customer will no longer be able to send messages in this channel. You can delete it later with **/delete**.",
+        "close_cancelled": "Ticket closure cancelled.",
+        "close_not_open": "The ticket must be open first. Use /close only on open tickets.",
+        "delete_requires_close": "Close the ticket first with /close. Only a closed ticket can be deleted.",
+        "delete_wait": "This ticket will be deleted in 3 seconds…",
+        "open_requires_closed": "Only a closed ticket can be reopened. Deleted and declined applications cannot be reopened.",
+        "command_opened": "Ticket reopened. Customer access to the channel has been restored.",
+        "reopened_title": "Ticket reopened",
+        "reopened_text": "Your ticket **#{number}** has been reopened. You can continue speaking with the ZTech team using the button below.",
         "transcript_ready": "Transcript prepared.",
         "ticket_closed_notice": "The ticket was closed by a ZTech representative.",
         "application_review": "A new application is waiting for the ZTech team to review it.",
@@ -562,18 +582,14 @@ class ZTechBot(commands.Bot):
             except discord.HTTPException:
                 return
         view = TicketLinkView(channel.jump_url, link_label or tr(lang, "open_ticket")) if channel else None
-        flow = self.flows.get(user_id)
-        # For an in-progress DM flow, keep using the same bot panel and edit it.
-        if flow and flow.message:
-            try:
-                await flow.message.edit(embed=embed, view=view)
-                return
-            except discord.HTTPException:
-                pass
+        # Status changes and ticket-created notifications are always separate new DMs.
+        # They must not overwrite the customer's language/menu wizard message.
         try:
             await user.send(embed=embed, view=view)
         except discord.Forbidden:
             log.info("Could not DM user %s (DMs disabled)", user_id)
+        except discord.HTTPException:
+            log.exception("Could not send ZTech notification to user %s", user_id)
 
     async def relay_to_user(self, ticket: sqlite3.Row, message: discord.Message) -> None:
         lang = ticket["lang"]
@@ -829,6 +845,14 @@ class DMFlow:
             except discord.HTTPException:
                 pass
 
+    async def retire_panel(self) -> None:
+        """Disable the completed wizard controls without replacing its content."""
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
     async def finish_request(self, *, kind: str, description: str, product: dict[str, Any] | None = None) -> None:
         guild = bot.get_guild(GUILD_ID) if GUILD_ID else None
         if guild is None:
@@ -843,11 +867,15 @@ class DMFlow:
         if active:
             channel = guild.get_channel(int(active["channel_id"]))
             embed = make_embed(self.lang, tr(self.lang, "created_title"), tr(self.lang, "already_open"))
-            await self.set_panel(embed, TicketLinkView(channel.jump_url, tr(self.lang, "open_ticket")) if isinstance(channel, discord.TextChannel) else None)
+            await self.retire_panel()
+            await bot.notify_user(self.user.id, self.lang, embed, channel if isinstance(channel, discord.TextChannel) else None)
+            bot.flows.pop(self.user.id, None)
             return
         pending = bot.db.latest_ticket_for_user(self.user.id, ("pending",))
         if pending:
-            await self.set_panel(make_embed(self.lang, tr(self.lang, "pending_title"), tr(self.lang, "pending_exists")))
+            await self.retire_panel()
+            await bot.notify_user(self.user.id, self.lang, make_embed(self.lang, tr(self.lang, "pending_title"), tr(self.lang, "pending_exists")))
+            bot.flows.pop(self.user.id, None)
             return
 
         category_key = product["category_key"] if product else ""
@@ -922,7 +950,9 @@ class DMFlow:
             embed = make_embed(self.lang, title, fields, footer_key="staff_footer")
             await channel.send(embed=embed, view=ApprovalView(number, self.user.id, self.lang))
             pending_embed = make_embed(self.lang, tr(self.lang, "pending_title"), tr(self.lang, "pending_text"))
-            await self.set_panel(pending_embed)
+            await self.retire_panel()
+            await bot.notify_user(self.user.id, self.lang, pending_embed)
+            bot.flows.pop(self.user.id, None)
             return
 
         detail_lines = []
@@ -951,24 +981,30 @@ class DMFlow:
                 "your messages will be relayed to the ticket automatically."
             )
         dm_embed = make_embed(self.lang, tr(self.lang, "created_title"), created_text)
-        await self.set_panel(dm_embed, TicketLinkView(channel.jump_url, tr(self.lang, "open_ticket")))
+        await self.retire_panel()
+        await bot.notify_user(self.user.id, self.lang, dm_embed, channel)
         # The wizard is complete. A later DM after /close or manual channel deletion
         # must start a fresh language-selection flow.
         bot.flows.pop(self.user.id, None)
 
     @staticmethod
     def channel_base(kind: str, category_key: str, product_name: str) -> str:
+        """Return the requested English ticket prefix, based on the actual request type."""
         if kind == "partnership":
             return "partnership"
-        if kind == "other" or kind == "question":
+        if kind in {"other", "question"}:
             return "other"
-        if category_key == "services":
-            return "service"
-        if category_key == "assets":
-            return "assets"
-        if category_key in {"airports", "destinations"}:
-            return slugify(product_name)
-        return slugify(product_name or category_key or "other")
+        if kind == "purchase":
+            if category_key == "services":
+                return "service"
+            if category_key == "assets":
+                return "assets"
+            if category_key in {"airports", "destinations"}:
+                # Airport/destination tickets use the first word of the English product name.
+                return slugify(product_name)
+            # Custom catalog categories keep their own distinct English key.
+            return slugify(category_key or "purchase")
+        return slugify(kind or category_key or "other")
 
 
 class LanguageView(discord.ui.View):
@@ -1287,10 +1323,12 @@ class ApprovalView(discord.ui.View):
         declined = make_embed(self.lang, tr(self.lang, "rejected_title"), tr(self.lang, "rejected_text"))
         await bot.notify_user(self.user_id, self.lang, declined)
         bot.flows.pop(self.user_id, None)
-        await interaction.response.edit_message(
-            embed=make_embed(self.lang, tr(self.lang, "rejected_title"), tr(self.lang, "rejected_staff")),
-            view=None,
-        )
+        if interaction.message:
+            try:
+                await interaction.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+        await interaction.response.send_message(tr(self.lang, "rejected_staff"), ephemeral=True)
 
 
 async def staff_and_ticket(interaction: discord.Interaction) -> sqlite3.Row | None:
@@ -1394,43 +1432,136 @@ async def catalog(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+class CloseConfirmView(discord.ui.View):
+    """Two-step confirmation for closing a ticket."""
+    def __init__(self, ticket_no: int) -> None:
+        super().__init__(timeout=120)
+        self.ticket_no = ticket_no
+        self.add_item(ActionButton(label="Close", style=discord.ButtonStyle.danger,
+                                   action=self.confirm, row=0,
+                                   custom_id=f"ztech:close:confirm:{ticket_no}"))
+        self.add_item(ActionButton(label="No", style=discord.ButtonStyle.secondary,
+                                   action=self.cancel, row=0,
+                                   custom_id=f"ztech:close:cancel:{ticket_no}"))
+
+    async def cancel(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(content=tr("en", "close_cancelled"), embed=None, view=None)
+
+    async def confirm(self, interaction: discord.Interaction) -> None:
+        row = bot.db.ticket_by_number(self.ticket_no)
+        if row is None or row["status"] != "open":
+            await interaction.response.send_message(tr("en", "close_not_open"), ephemeral=True)
+            return
+        if not isinstance(interaction.user, discord.Member) or not bot.is_staff(interaction.user):
+            await interaction.response.send_message(tr(row["lang"], "admin_only"), ephemeral=True)
+            return
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel) or channel.id != int(row["channel_id"]):
+            await interaction.response.send_message(tr(row["lang"], "ticket_not_found"), ephemeral=True)
+            return
+        guild = interaction.guild
+        member = await bot.get_member(guild, int(row["user_id"])) if guild else None
+        try:
+            if member:
+                overwrite = channel.overwrites_for(member)
+                overwrite.view_channel = True
+                overwrite.send_messages = False
+                overwrite.add_reactions = False
+                await channel.set_permissions(member, overwrite=overwrite, reason="ZTech ticket closed")
+            await channel.edit(name=f"closed-{self.ticket_no:04d}")
+        except discord.HTTPException:
+            log.exception("Failed to close ZTech ticket #%04d", self.ticket_no)
+            await interaction.response.send_message("Could not close the ticket. Check bot permissions.", ephemeral=True)
+            return
+
+        bot.db.update_ticket_status(self.ticket_no, "closed")
+        lang = row["lang"]
+        await channel.send(embed=make_embed(lang, tr(lang, "closed_title"), tr(lang, "ticket_closed_notice")))
+        user_embed = make_embed(
+            lang, tr(lang, "closed_title"),
+            tr(lang, "closed_text", number=f"{self.ticket_no:04d}"),
+        )
+        await bot.notify_user(int(row["user_id"]), lang, user_embed)
+        bot.flows.pop(int(row["user_id"]), None)
+        await interaction.response.edit_message(content=tr(lang, "command_closed"), embed=None, view=None)
+
+
 @bot.tree.command(name="close", description="Close this ZTech ticket")
 async def close_ticket(interaction: discord.Interaction) -> None:
     row = await staff_and_ticket(interaction)
     if row is None:
         return
     if row["status"] != "open":
-        await interaction.response.send_message("This ticket is not open.", ephemeral=True)
+        await interaction.response.send_message(tr(row["lang"], "close_not_open"), ephemeral=True)
+        return
+    number = int(row["ticket_no"])
+    embed = make_embed(
+        row["lang"], tr(row["lang"], "close_confirm_title"),
+        tr(row["lang"], "close_confirm_text", number=f"{number:04d}"),
+        color=ZTECH_PALETTE["orange"],
+    )
+    await interaction.response.send_message(embed=embed, view=CloseConfirmView(number), ephemeral=True)
+
+
+@bot.tree.command(name="open", description="Reopen a closed ZTech ticket")
+async def open_ticket(interaction: discord.Interaction) -> None:
+    row = await staff_and_ticket(interaction)
+    if row is None:
+        return
+    if row["status"] != "closed":
+        await interaction.response.send_message(tr(row["lang"], "open_requires_closed"), ephemeral=True)
         return
     channel = interaction.channel
     assert isinstance(channel, discord.TextChannel)
     guild = interaction.guild
     member = await bot.get_member(guild, int(row["user_id"])) if guild else None
-    if member:
-        overwrite = channel.overwrites_for(member)
-        overwrite.send_messages = False
-        overwrite.add_reactions = False
-        await channel.set_permissions(member, overwrite=overwrite, reason="ZTech ticket closed")
-    await channel.edit(name=f"closed-{int(row['ticket_no']):04d}")
-    bot.db.update_ticket_status(int(row["ticket_no"]), "closed")
+    try:
+        if member:
+            overwrite = channel.overwrites_for(member)
+            overwrite.view_channel = True
+            overwrite.send_messages = True
+            overwrite.read_message_history = True
+            overwrite.attach_files = True
+            overwrite.embed_links = True
+            await channel.set_permissions(member, overwrite=overwrite, reason="ZTech ticket reopened")
+        number = int(row["ticket_no"])
+        flag = "🇷🇺" if row["lang"] == "ru" else "🇬🇧"
+        base = slugify(row["channel_base"])
+        await channel.edit(name=f"{flag}-{base}-{number:04d}")
+    except discord.HTTPException:
+        log.exception("Failed to reopen ZTech ticket #%04d", row["ticket_no"])
+        await interaction.response.send_message("Could not reopen the ticket. Check bot permissions.", ephemeral=True)
+        return
+
+    bot.db.update_ticket_status(int(row["ticket_no"]), "open")
     lang = row["lang"]
-    await interaction.response.send_message(embed=make_embed(lang, tr(lang, "closed_title"), tr(lang, "ticket_closed_notice")))
-    user_embed = make_embed(lang, tr(lang, "closed_title"), tr(lang, "closed_text", number=f"{int(row['ticket_no']):04d}"))
-    await bot.notify_user(int(row["user_id"]), lang, user_embed)
-    bot.flows.pop(int(row["user_id"]), None)
+    number = int(row["ticket_no"])
+    await channel.send(embed=make_embed(lang, tr(lang, "reopened_title"), tr(lang, "command_opened")))
+    user_embed = make_embed(lang, tr(lang, "reopened_title"), tr(lang, "reopened_text", number=f"{number:04d}"))
+    await bot.notify_user(int(row["user_id"]), lang, user_embed, channel)
+    await interaction.response.send_message(tr(lang, "command_opened"), ephemeral=True)
 
 
-@bot.tree.command(name="delete", description="Delete this ZTech ticket channel")
+@bot.tree.command(name="delete", description="Delete a closed ZTech ticket channel")
 async def delete_ticket(interaction: discord.Interaction) -> None:
     row = await staff_and_ticket(interaction)
     if row is None:
         return
+    # A rejected application is already terminal and has never been opened for the customer.
+    if row["status"] not in {"closed", "declined"}:
+        await interaction.response.send_message(tr(row["lang"], "delete_requires_close"), ephemeral=True)
+        return
     channel = interaction.channel
     assert isinstance(channel, discord.TextChannel)
+    await interaction.response.send_message(tr(row["lang"], "delete_wait"), ephemeral=True)
+    await asyncio.sleep(3)
+    try:
+        await channel.delete(reason=f"ZTech ticket #{int(row['ticket_no']):04d} deleted by staff")
+    except discord.HTTPException:
+        log.exception("Could not delete ZTech ticket #%04d", row["ticket_no"])
+        return
     bot.db.update_ticket_status(int(row["ticket_no"]), "deleted")
     bot.flows.pop(int(row["user_id"]), None)
-    await interaction.response.send_message(tr(row["lang"], "command_deleted"), ephemeral=True)
-    await channel.delete(reason=f"ZTech ticket #{int(row['ticket_no']):04d} deleted by staff")
 
 
 @bot.tree.command(name="transcript", description="Create a text transcript of this ZTech ticket")
