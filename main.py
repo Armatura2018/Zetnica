@@ -18,7 +18,7 @@ from discord.ext import commands, tasks
 
 # ============================================================
 # ZTech ModMail / Shop Support Bot
-# Version 10 | Python 3.11+ | discord.py 2.x | SQLite in Bothost /app/data
+# Version 11 | Python 3.11+ | discord.py 2.x | SQLite in Bothost /app/data
 # ============================================================
 
 logging.basicConfig(
@@ -135,7 +135,7 @@ TEXT: dict[str, dict[str, str]] = {
         "created_title": "Ваше обращение открыто",
         "created_text": "Ваше обращение зарегистрировано под номером **#{number}**. Для продолжения нажмите кнопку **«Открыть тикет»** ниже — она перенесёт вас в приватный канал поддержки на сервере ZTech.\n\nВ канале вы сможете общаться с представителями магазина, уточнять детали и прикреплять необходимые материалы. Пожалуйста, отправляйте дальнейшие сообщения непосредственно в созданный канал тикета.",
         "ticket_title": "Тикет создан",
-        "ticket_wait": "{mention}\n**Ваше обращение принято в работу.**\n\nКоманда ZTech получила информацию о запросе. Пожалуйста, дождитесь ответа представителя в этом канале. Чтобы ускорить рассмотрение, сохраняйте переписку по теме обращения в одном тикете и прикладывайте дополнительные сведения здесь же.",
+        "ticket_wait": "**Ваше обращение принято в работу.**\n\nКоманда ZTech получила информацию о запросе. Пожалуйста, дождитесь ответа представителя в этом канале. Чтобы ускорить рассмотрение, сохраняйте переписку по теме обращения в одном тикете и прикладывайте дополнительные сведения здесь же.",
         "ticket_question": "Вопрос клиента",
         "ticket_product": "Товар",
         "ticket_request": "Описание запроса",
@@ -237,7 +237,7 @@ TEXT: dict[str, dict[str, str]] = {
         "created_title": "Your request is open",
         "created_text": "Your request has been registered as **ticket #{number}**. Press **Open ticket** below to enter your private support channel on the ZTech server.\n\nYou can communicate with the shop team, clarify details and attach relevant files in that channel. Please send any further messages directly in the ticket channel.",
         "ticket_title": "Ticket created",
-        "ticket_wait": "{mention}\n**Your request has been received.**\n\nThe ZTech team has the information you submitted. Please wait for a representative to respond in this channel. To keep the conversation clear, please keep all updates about this request in the same ticket and attach any relevant details here.",
+        "ticket_wait": "**Your request has been received.**\n\nThe ZTech team has the information you submitted. Please wait for a representative to respond in this channel. To keep the conversation clear, please keep all updates about this request in the same ticket and attach any relevant details here.",
         "ticket_question": "Customer question",
         "ticket_product": "Product",
         "ticket_request": "Request details",
@@ -300,8 +300,8 @@ TEXT: dict[str, dict[str, str]] = {
 
 DEFAULT_CATEGORIES = [
     ("services", "Сервисы", "Services"),
-    ("airports", "Аэропорты на вылет", "Airports"),
-    ("destinations", "Аэропорты на прилет", "Destinations"),
+    ("airports", "Аэропорты", "Airports"),
+    ("destinations", "Направления", "Destinations"),
     ("assets", "Ассеты", "Assets"),
 ]
 
@@ -413,6 +413,7 @@ class Database:
                     kind TEXT NOT NULL,
                     category_key TEXT NOT NULL DEFAULT '',
                     product_name TEXT NOT NULL DEFAULT '',
+                    request_text TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL,
                     channel_base TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -421,6 +422,16 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_tickets_user_status ON tickets(user_id, status);
                 """
             )
+            # Backward-compatible migration: retain the customer's original request
+            # so accepted applications can be shown below the welcome text in one Embed.
+            ticket_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(tickets)").fetchall()
+            }
+            if "request_text" not in ticket_columns:
+                conn.execute(
+                    "ALTER TABLE tickets ADD COLUMN request_text TEXT NOT NULL DEFAULT ''"
+                )
+
             # Backward-compatible migration: products created by older ZTech versions
             # receive availability=1 (available for purchase) without losing catalog data.
             product_columns = {
@@ -476,14 +487,14 @@ class Database:
 
     def add_ticket(self, *, number: int, guild_id: int, channel_id: int, user_id: int,
                    lang: str, kind: str, category_key: str, product_name: str,
-                   status: str, channel_base: str) -> None:
+                   request_text: str = "", status: str, channel_base: str) -> None:
         with self.connect() as conn:
             conn.execute(
                 """INSERT INTO tickets(ticket_no, guild_id, channel_id, user_id, lang, kind,
-                   category_key, product_name, status, channel_base, created_at)
-                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   category_key, product_name, request_text, status, channel_base, created_at)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (number, guild_id, channel_id, user_id, lang, kind, category_key,
-                 product_name, status, channel_base, now_utc().isoformat()),
+                 product_name, request_text, status, channel_base, now_utc().isoformat()),
             )
 
     def ticket_by_channel(self, channel_id: int) -> sqlite3.Row | None:
@@ -1078,7 +1089,7 @@ class DMFlow:
         bot.db.add_ticket(
             number=number, guild_id=guild.id, channel_id=channel.id, user_id=self.user.id,
             lang=self.lang, kind=kind, category_key=category_key,
-            product_name=product_name, status=status, channel_base=base,
+            product_name=product_name, request_text=description, status=status, channel_base=base,
         )
 
         if approval_required:
@@ -1098,15 +1109,23 @@ class DMFlow:
 
         detail_lines = []
         if product_name:
-            detail_lines.append(f"**{tr(self.lang, 'ticket_product')}:** {product_name}")
+            detail_lines.append(f"**{tr(self.lang, 'ticket_product')}:** {safe_text(product_name, 300)}")
         if kind == "question":
             detail_lines.append(f"**{tr(self.lang, 'ticket_question')}:**\n{safe_text(description, 2500)}")
         elif description:
             detail_lines.append(f"**{tr(self.lang, 'ticket_request')}:**\n{safe_text(description, 2500)}")
-        body = "\n\n".join(detail_lines) if detail_lines else tr(self.lang, "ticket_wait", mention=member.mention)
-        embed = make_embed(self.lang, tr(self.lang, "ticket_title"), body, footer_key="staff_footer")
+
+        # Put the complete welcome/instructions and the customer's question in ONE Embed.
+        # The Discord message content contains only the customer ping.
+        intro = tr(self.lang, "ticket_wait").strip()
+        details = "\n\n".join(detail_lines).strip()
+        body = f"{intro}\n\n{details}" if details else intro
+        embed = make_embed(
+            self.lang, tr(self.lang, "ticket_title"), safe_text(body, 4096),
+            footer_key="staff_footer",
+        )
         await channel.send(
-            content=tr(self.lang, "ticket_wait", mention=member.mention),
+            content=member.mention,
             embed=embed,
             allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
         )
@@ -1468,12 +1487,37 @@ class ApprovalView(discord.ui.View):
         )
         await channel.edit(overwrites=overwrites, reason=f"Application #{self.ticket_no:04d} accepted")
         bot.db.update_ticket_status(self.ticket_no, "open")
+        # Rebuild the customer-facing ticket introduction in a single Embed.
+        # First use the request saved in SQLite. For pending tickets created by an
+        # older version, recover it from the review Embed before purging that message.
+        application_text_raw = str(row["request_text"] or "")
+        if not application_text_raw:
+            marker = f"**{tr(self.lang, 'ticket_application')}:**\n"
+            try:
+                async for old_message in channel.history(limit=50, oldest_first=True):
+                    for old_embed in old_message.embeds:
+                        old_description = old_embed.description or ""
+                        if marker in old_description:
+                            application_text_raw = old_description.split(marker, 1)[1].strip()
+                            break
+                    if application_text_raw:
+                        break
+            except discord.HTTPException:
+                log.exception("Could not recover legacy application text for ticket %s", self.ticket_no)
         try:
             await channel.purge(limit=None)
         except discord.HTTPException:
             log.exception("Could not clear approval ticket %s; check Manage Messages permission", self.ticket_no)
-        wait_text = tr(self.lang, "ticket_wait", mention="").replace("\n", " ").strip()
-        wait_embed = make_embed(self.lang, tr(self.lang, "ticket_title"), wait_text, footer_key="staff_footer")
+        wait_parts = [tr(self.lang, "ticket_wait").strip()]
+        application_text = safe_text(application_text_raw, 2500)
+        if application_text:
+            wait_parts.append(
+                f"**{tr(self.lang, 'ticket_application')}:**\n{application_text}"
+            )
+        wait_embed = make_embed(
+            self.lang, tr(self.lang, "ticket_title"),
+            safe_text("\n\n".join(wait_parts), 4096), footer_key="staff_footer",
+        )
         await channel.send(
             content=member.mention,
             embed=wait_embed,
