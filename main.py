@@ -300,8 +300,8 @@ TEXT: dict[str, dict[str, str]] = {
 
 DEFAULT_CATEGORIES = [
     ("services", "Сервисы", "Services"),
-    ("airports", "Аэропорты", "Airports"),
-    ("destinations", "Направления", "Destinations"),
+    ("airports", "Аэропорты на вылет", "Airports"),
+    ("destinations", "Аэропорты на прилет", "Destinations"),
     ("assets", "Ассеты", "Assets"),
 ]
 
