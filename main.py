@@ -18,7 +18,7 @@ from discord.ext import commands, tasks
 
 # ============================================================
 # ZTech ModMail / Shop Support Bot
-# Python 3.11+ | discord.py 2.x | SQLite in Bothost /app/data
+# Version 10 | Python 3.11+ | discord.py 2.x | SQLite in Bothost /app/data
 # ============================================================
 
 logging.basicConfig(
@@ -106,6 +106,17 @@ TEXT: dict[str, dict[str, str]] = {
         "choose_product_title": "Выберите товар",
         "choose_product": "Ниже отображаются товары выбранной категории. Выберите конкретную позицию, чтобы продолжить оформление обращения. Для услуг бот дополнительно попросит описать ваш заказ, чтобы команда сразу поняла, что именно требуется.",
         "no_products": "В этой категории пока нет доступных товаров. Вернитесь назад или напишите нам позже.",
+        "product_unavailable_title": "Товар временно недоступен",
+        "product_unavailable_text": "К сожалению, оформление заказа на **{product}** сейчас временно приостановлено. Товар остаётся в каталоге, но принять заказ на него пока нельзя. Попробуйте выбрать другую позицию или обратитесь к команде ZTech за уточнением.",
+        "product_unavailable_option": "Заказ временно отключён",
+        "product_availability_updated": "Статус товара **{product}** обновлён: {status}.",
+        "product_status_available": "заказы включены",
+        "product_status_unavailable": "заказы выключены",
+        "transcript_closed_only": "Транскрипт можно создать только после закрытия тикета командой **/close**.",
+        "transcript_admin_channel_missing": "Не удалось найти текстовый канал архива транскриптов. Проверьте PRODUCTS_ADMIN_CHANNEL_ID и права бота.",
+        "transcript_saved_title": "Транскрипт сохранён",
+        "transcript_saved_text": "Текстовая история тикета **#{number}** сохранена в канале {channel}. [Открыть сообщение с файлом]({url}). Доступ к архиву определяется правами участников этого канала.",
+        "transcript_archived": "Транскрипт тикета #{number} отправлен в канал архива.",
         "back": "Назад",
         "prev": "Предыдущая",
         "next": "Следующая",
@@ -146,7 +157,7 @@ TEXT: dict[str, dict[str, str]] = {
         "staff_only": "Эта кнопка доступна только сотрудникам ZTech.",
         "ticket_not_found": "Эта команда работает только внутри тикета ZTech.",
         "admin_channel_only": "Управлять каталогом можно только в выделенном канале магазина.",
-        "admin_only": "Недостаточно прав. Нужна роль команды или право Manage Server.",
+        "admin_only": "Недостаточно прав. Для управления тикетами необходима назначенная роль STAFF_ROLE.",
         "product_added": "Товар добавлен в каталог.",
         "product_removed": "Товар удалён из каталога.",
         "product_missing": "Товар не найден. Укажите точное русское или английское название.",
@@ -197,6 +208,17 @@ TEXT: dict[str, dict[str, str]] = {
         "choose_product_title": "Choose a product",
         "choose_product": "The products in your selected category are listed below. Choose an item to continue. For services, we will also ask you to describe the order so that our team understands exactly what you need.",
         "no_products": "There are no products in this category yet. Go back or contact us later.",
+        "product_unavailable_title": "Product temporarily unavailable",
+        "product_unavailable_text": "Unfortunately, ordering **{product}** is temporarily paused. The product remains visible in the catalog, but we cannot accept orders for it right now. Please choose another item or contact the ZTech team for an update.",
+        "product_unavailable_option": "Ordering is temporarily disabled",
+        "product_availability_updated": "Availability for **{product}** updated: {status}.",
+        "product_status_available": "orders enabled",
+        "product_status_unavailable": "orders disabled",
+        "transcript_closed_only": "A transcript can only be created after the ticket has been closed with **/close**.",
+        "transcript_admin_channel_missing": "The transcript archive text channel could not be found. Check PRODUCTS_ADMIN_CHANNEL_ID and the bot's permissions.",
+        "transcript_saved_title": "Transcript saved",
+        "transcript_saved_text": "The text history for ticket **#{number}** was saved in {channel}. [Open the file message]({url}). Access to the archive is controlled by that channel's permissions.",
+        "transcript_archived": "Transcript for ticket #{number} was sent to the archive channel.",
         "back": "Back",
         "prev": "Previous",
         "next": "Next",
@@ -237,7 +259,7 @@ TEXT: dict[str, dict[str, str]] = {
         "staff_only": "This button is available to ZTech staff only.",
         "ticket_not_found": "This command can only be used inside a ZTech ticket.",
         "admin_channel_only": "The catalog can only be managed in the designated shop channel.",
-        "admin_only": "You do not have permission. A staff role or Manage Server permission is required.",
+        "admin_only": "You do not have permission. The configured STAFF_ROLE is required to manage tickets.",
         "product_added": "Product added to the catalog.",
         "product_removed": "Product removed from the catalog.",
         "product_missing": "Product not found. Enter its exact Russian or English name.",
@@ -399,6 +421,15 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_tickets_user_status ON tickets(user_id, status);
                 """
             )
+            # Backward-compatible migration: products created by older ZTech versions
+            # receive availability=1 (available for purchase) without losing catalog data.
+            product_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(products)").fetchall()
+            }
+            if "is_available" not in product_columns:
+                conn.execute(
+                    "ALTER TABLE products ADD COLUMN is_available INTEGER NOT NULL DEFAULT 1"
+                )
             for key, name_ru, name_en in DEFAULT_CATEGORIES:
                 conn.execute(
                     "INSERT OR IGNORE INTO categories(key, name_ru, name_en, is_default) VALUES (?, ?, ?, 1)",
@@ -528,6 +559,24 @@ class Database:
         except sqlite3.IntegrityError:
             return False
 
+    def product_by_id(self, product_id: int) -> sqlite3.Row | None:
+        with self.connect() as conn:
+            return conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+
+    def set_product_availability(self, category_key: str, product_id: int, is_available: bool) -> sqlite3.Row | None:
+        with self.connect() as conn:
+            product = conn.execute(
+                "SELECT * FROM products WHERE id=? AND category_key=?",
+                (product_id, category_key),
+            ).fetchone()
+            if product is None:
+                return None
+            conn.execute(
+                "UPDATE products SET is_available=? WHERE id=?",
+                (1 if is_available else 0, product_id),
+            )
+            return conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+
     def remove_product(self, category_key: str, exact_name: str) -> bool:
         with self.connect() as conn:
             cur = conn.execute(
@@ -612,11 +661,16 @@ class ZTechBot(commands.Bot):
     def get_staff_role(self, guild: discord.Guild) -> discord.Role | None:
         return guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
 
-    def is_staff(self, member: discord.Member) -> bool:
-        if member.guild_permissions.manage_guild or member.guild_permissions.administrator:
-            return True
+    def has_staff_role(self, member: discord.Member) -> bool:
+        """Strict check for ticket commands: the configured STAFF_ROLE_ID is required."""
         role = self.get_staff_role(member.guild)
         return bool(role and role in member.roles)
+
+    def is_staff(self, member: discord.Member) -> bool:
+        # Broader staff check used for catalog/admin workflows and staff chat routing.
+        if member.guild_permissions.manage_guild or member.guild_permissions.administrator:
+            return True
+        return self.has_staff_role(member)
 
     async def get_member(self, guild: discord.Guild, user_id: int) -> discord.Member | None:
         member = guild.get_member(user_id)
@@ -891,6 +945,21 @@ class DMFlow:
         )
         await self.edit_from_interaction(interaction, embed, ProductMenuView(self, category_key, products, page, total_pages))
 
+    async def show_products_after_unavailable(self, category_key: str) -> None:
+        category = bot.db.get_category(category_key)
+        products = bot.db.list_products(category_key)
+        if not category or not products:
+            return
+        total_pages = max(1, (len(products) + 24) // 25)
+        category_name = category["name_en"] if self.lang == "en" else category["name_ru"]
+        panel = make_embed(
+            self.lang,
+            tr(self.lang, "choose_product_title"),
+            f"**{category_name}**\n{tr(self.lang, 'choose_product')}\n\n*1/{total_pages}*",
+            color=ZTECH_PALETTE["pink"],
+        )
+        await self.set_panel(panel, ProductMenuView(self, category_key, products, 0, total_pages))
+
     async def set_panel(self, embed: discord.Embed, view: discord.ui.View | None = None) -> None:
         self.touch()
         if self.message:
@@ -931,6 +1000,24 @@ class DMFlow:
             await bot.notify_user(self.user.id, self.lang, make_embed(self.lang, tr(self.lang, "pending_title"), tr(self.lang, "pending_exists")))
             bot.flows.pop(self.user.id, None)
             return
+
+        if product is not None:
+            current_product = bot.db.product_by_id(int(product["id"]))
+            if current_product is None or not bool(current_product["is_available"]):
+                product_label = product["name_en"] if self.lang == "en" else product["name_ru"]
+                await bot.notify_user(
+                    self.user.id,
+                    self.lang,
+                    make_embed(
+                        self.lang,
+                        tr(self.lang, "product_unavailable_title"),
+                        tr(self.lang, "product_unavailable_text", product=product_label),
+                        color=ZTECH_PALETTE["orange"],
+                    ),
+                )
+                await self.show_products_after_unavailable(product["category_key"])
+                return
+            product = dict(current_product)
 
         category_key = product["category_key"] if product else ""
         product_name = (product["name_en"] if self.lang == "en" else product["name_ru"]) if product else ""
@@ -1234,11 +1321,44 @@ class ProductSelect(discord.ui.Select):
         for row in products:
             name = row["name_en"] if flow.lang == "en" else row["name_ru"]
             desc = row["description_en"] if flow.lang == "en" else row["description_ru"]
-            options.append(discord.SelectOption(label=name[:100], value=str(row["id"]), description=(desc[:100] if desc else None)))
+            available = bool(row["is_available"])
+            if not available:
+                desc = tr(flow.lang, "product_unavailable_option")
+            options.append(discord.SelectOption(
+                label=name[:100],
+                value=str(row["id"]),
+                description=(desc[:100] if desc else None),
+                emoji=("🟢" if available else "⛔"),
+            ))
         super().__init__(placeholder=tr(flow.lang, "choose_product")[:150], min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction) -> None:
         product = self.products[self.values[0]]
+        if not bool(product["is_available"]):
+            name = product["name_en"] if self.flow.lang == "en" else product["name_ru"]
+            unavailable = make_embed(
+                self.flow.lang,
+                tr(self.flow.lang, "product_unavailable_title"),
+                tr(self.flow.lang, "product_unavailable_text", product=name),
+                color=ZTECH_PALETTE["orange"],
+            )
+            # Send a fresh DM response and keep the catalog menu intact.
+            await interaction.response.send_message(embed=unavailable)
+            return
+        # Re-check the persistent state in case staff disabled the product after
+        # the dropdown was rendered but before the customer selected it.
+        current = bot.db.product_by_id(int(product["id"]))
+        if current is None or not bool(current["is_available"]):
+            name = product["name_en"] if self.flow.lang == "en" else product["name_ru"]
+            unavailable = make_embed(
+                self.flow.lang,
+                tr(self.flow.lang, "product_unavailable_title"),
+                tr(self.flow.lang, "product_unavailable_text", product=name),
+                color=ZTECH_PALETTE["orange"],
+            )
+            await interaction.response.send_message(embed=unavailable)
+            return
+        product = dict(current)
         if product["category_key"] == "services":
             self.flow.touch()
             await interaction.response.send_modal(RequestModal(self.flow, "service", product=product))
@@ -1388,7 +1508,9 @@ class ApprovalView(discord.ui.View):
 
 
 async def staff_and_ticket(interaction: discord.Interaction) -> sqlite3.Row | None:
-    if not isinstance(interaction.user, discord.Member) or not bot.is_staff(interaction.user):
+    # Ticket-management commands require the exact configured STAFF_ROLE_ID.
+    # Administrator/Manage Server permissions alone do not bypass this rule.
+    if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
         await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
         return None
     if not isinstance(interaction.channel, discord.TextChannel):
@@ -1436,6 +1558,19 @@ async def product_add(interaction: discord.Interaction, category: str, name_ru: 
     await interaction.response.send_message(tr("en", "product_added") if ok else "A product with that name already exists.", ephemeral=True)
 
 
+@product_add.autocomplete("category")
+async def product_add_category_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    needle = current.casefold()
+    choices = []
+    for row in bot.db.list_categories():
+        label = f"{row['name_en']} ({row['key']})"
+        if not needle or needle in row["key"].casefold() or needle in row["name_en"].casefold() or needle in row["name_ru"].casefold():
+            choices.append(app_commands.Choice(name=label[:100], value=row["key"]))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
 @bot.tree.command(name="product_remove", description="Remove a product from the ZTech catalog")
 @app_commands.describe(category="Category key", exact_name="Exact Russian or English product name")
 async def product_remove(interaction: discord.Interaction, category: str, exact_name: str) -> None:
@@ -1443,6 +1578,69 @@ async def product_remove(interaction: discord.Interaction, category: str, exact_
         return
     ok = bot.db.remove_product(category.lower(), exact_name)
     await interaction.response.send_message(tr("en", "product_removed") if ok else tr("en", "product_missing"), ephemeral=True)
+
+
+@product_remove.autocomplete("category")
+async def product_remove_category_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    needle = current.casefold()
+    choices = []
+    for row in bot.db.list_categories():
+        if not needle or needle in row["key"].casefold() or needle in row["name_en"].casefold() or needle in row["name_ru"].casefold():
+            choices.append(app_commands.Choice(name=f"{row['name_en']} ({row['key']})"[:100], value=row["key"]))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@bot.tree.command(name="product_availability", description="Enable or disable ordering for a catalog product")
+@app_commands.describe(category="Choose an existing catalog category", product="Choose a product", available="Whether customers can order this product")
+async def product_availability(interaction: discord.Interaction, category: str, product: str, available: bool) -> None:
+    if not await check_catalog_admin(interaction):
+        return
+    try:
+        product_id = int(product)
+    except (TypeError, ValueError):
+        await interaction.response.send_message(tr("en", "product_missing"), ephemeral=True)
+        return
+    updated = bot.db.set_product_availability(category.lower(), product_id, available)
+    if updated is None:
+        await interaction.response.send_message(tr("en", "product_missing"), ephemeral=True)
+        return
+    product_name = updated["name_en"]
+    status_text = tr("en", "product_status_available" if available else "product_status_unavailable")
+    await interaction.response.send_message(
+        tr("en", "product_availability_updated", product=product_name, status=status_text),
+        ephemeral=True,
+    )
+
+
+@product_availability.autocomplete("category")
+async def product_availability_category_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    needle = current.casefold()
+    choices = []
+    for row in bot.db.list_categories():
+        if not needle or needle in row["key"].casefold() or needle in row["name_en"].casefold() or needle in row["name_ru"].casefold():
+            choices.append(app_commands.Choice(name=f"{row['name_en']} ({row['key']})"[:100], value=row["key"]))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@product_availability.autocomplete("product")
+async def product_availability_product_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    category_key = getattr(interaction.namespace, "category", "")
+    if not category_key:
+        return []
+    needle = current.casefold()
+    choices = []
+    for row in bot.db.list_products(str(category_key)):
+        if not needle or needle in row["name_en"].casefold() or needle in row["name_ru"].casefold():
+            suffix = " · available" if row["is_available"] else " · disabled"
+            label = f"{row['name_en']} / {row['name_ru']}{suffix}"
+            choices.append(app_commands.Choice(name=label[:100], value=str(row["id"])))
+        if len(choices) >= 25:
+            break
+    return choices
 
 
 @bot.tree.command(name="category_add", description="Add a bilingual product category")
@@ -1480,7 +1678,10 @@ async def catalog(interaction: discord.Interaction) -> None:
     embed = make_embed("en", "ZTech Catalog", "Current categories and products")
     for category in bot.db.list_categories():
         products = bot.db.list_products(category["key"])
-        lines = [f"• {p['name_en']} / {p['name_ru']}" for p in products[:15]]
+        lines = [
+            f"• {'✅' if p['is_available'] else '⛔'} {p['name_en']} / {p['name_ru']}"
+            for p in products[:15]
+        ]
         value = "\n".join(lines) if lines else "—"
         if len(products) > 15:
             value += f"\n…and {len(products) - 15} more"
@@ -1508,7 +1709,7 @@ class CloseConfirmView(discord.ui.View):
         if row is None or row["status"] != "open":
             await interaction.response.send_message(tr("en", "close_not_open"), ephemeral=True)
             return
-        if not isinstance(interaction.user, discord.Member) or not bot.is_staff(interaction.user):
+        if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
             await interaction.response.send_message(tr(row["lang"], "admin_only"), ephemeral=True)
             return
         channel = interaction.channel
@@ -1660,20 +1861,45 @@ async def delete_ticket(interaction: discord.Interaction) -> None:
     log.info("ZTech ticket #%04d deleted", ticket_no)
 
 
-@bot.tree.command(name="transcript", description="Create a text transcript of this ZTech ticket")
+@bot.tree.command(name="transcript", description="Archive a text transcript of a closed ZTech ticket")
 async def transcript_ticket(interaction: discord.Interaction) -> None:
     row = await staff_and_ticket(interaction)
     if row is None:
         return
+    if row["status"] != "closed":
+        await interaction.response.send_message(
+            tr(row["lang"], "transcript_closed_only"), ephemeral=True
+        )
+        return
+
     channel = interaction.channel
     assert isinstance(channel, discord.TextChannel)
+
+    archive_channel: discord.abc.GuildChannel | discord.Thread | None = None
+    if PRODUCTS_ADMIN_CHANNEL_ID:
+        archive_channel = bot.get_channel(PRODUCTS_ADMIN_CHANNEL_ID)
+        if archive_channel is None:
+            try:
+                archive_channel = await bot.fetch_channel(PRODUCTS_ADMIN_CHANNEL_ID)
+            except discord.HTTPException:
+                archive_channel = None
+    if not isinstance(archive_channel, discord.TextChannel) or archive_channel.guild.id != channel.guild.id:
+        await interaction.response.send_message(
+            tr(row["lang"], "transcript_admin_channel_missing"), ephemeral=True
+        )
+        return
+
     await interaction.response.defer(ephemeral=True, thinking=True)
+    ticket_no = int(row["ticket_no"])
     lines = [
-        f"ZTech ticket #{int(row['ticket_no']):04d}",
+        f"ZTech ticket #{ticket_no:04d}",
         f"User ID: {row['user_id']}",
         f"Type: {row['kind']}",
+        f"Category: {row['category_key']}",
+        f"Product: {row['product_name']}",
         f"Status: {row['status']}",
         f"Created: {row['created_at']}",
+        f"Closed: {row['closed_at']}",
         "=" * 72,
         "",
     ]
@@ -1692,9 +1918,55 @@ async def transcript_ticket(interaction: discord.Interaction) -> None:
         for attachment in msg.attachments:
             lines.append(f"[ATTACHMENT] {attachment.filename}: {attachment.url}")
         lines.append("")
-    content = "\n".join(lines)
-    file = discord.File(io.BytesIO(content.encode("utf-8")), filename=f"ZTech-transcript-{int(row['ticket_no']):04d}.txt")
-    await interaction.followup.send(content=tr(row["lang"], "transcript_ready"), file=file, ephemeral=True)
+
+    filename = f"ZTech-transcript-{ticket_no:04d}.txt"
+    transcript_file = discord.File(io.BytesIO("\n".join(lines).encode("utf-8")), filename=filename)
+    archive_embed = make_embed(
+        row["lang"],
+        f"ZTech · Ticket #{ticket_no:04d}",
+        f"Transcript archive\nCustomer ID: `{row['user_id']}`\nTicket type: `{row['kind']}`\nChannel: {channel.mention}",
+        color=BRAND_COLOR,
+    )
+    try:
+        archived_message = await archive_channel.send(
+            embed=archive_embed,
+            file=transcript_file,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except discord.Forbidden:
+        log.exception("Missing permission to upload transcript for ticket #%04d", ticket_no)
+        await interaction.followup.send(
+            tr(row["lang"], "transcript_admin_channel_missing"), ephemeral=True
+        )
+        return
+    except discord.HTTPException:
+        log.exception("Could not upload transcript for ticket #%04d", ticket_no)
+        await interaction.followup.send(
+            "Discord could not upload the transcript. Check the bot logs and channel upload permissions.",
+            ephemeral=True,
+        )
+        return
+
+    ticket_notice = make_embed(
+        row["lang"],
+        tr(row["lang"], "transcript_saved_title"),
+        tr(
+            row["lang"],
+            "transcript_saved_text",
+            number=f"{ticket_no:04d}",
+            channel=archive_channel.mention,
+            url=archived_message.jump_url,
+        ),
+        color=BRAND_COLOR,
+    )
+    try:
+        await channel.send(embed=ticket_notice)
+    except discord.HTTPException:
+        log.exception("Transcript uploaded but could not post archive link in ticket #%04d", ticket_no)
+    await interaction.followup.send(
+        tr(row["lang"], "transcript_archived", number=f"{ticket_no:04d}"),
+        ephemeral=True,
+    )
 
 
 @bot.tree.error
