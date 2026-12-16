@@ -1,24 +1,30 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import io
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlencode
 
+import aiohttp
+from aiohttp import web
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
 # ============================================================
 # ZTech ModMail / Shop Support Bot
-# Version 11 | Python 3.11+ | discord.py 2.x | SQLite in Bothost /app/data
+# Version 12 | Python 3.11+ | discord.py 2.x | SQLite in Bothost /app/data
 # ============================================================
 
 logging.basicConfig(
@@ -50,6 +56,13 @@ CUSTOM_EMOJI = os.getenv("CUSTOM_EMOJI", "💠").strip() or "💠"
 # start or continue the support flow, not trigger reaction API requests.
 REACT_TO_DMS = False
 BRAND_LOGO_URL = os.getenv("BRAND_LOGO_URL", "").strip()
+
+# Roblox OAuth (register an app in Roblox Creator Dashboard and configure an
+# HTTPS redirect URL pointing to this bot's public callback endpoint).
+ROBLOX_CLIENT_ID = os.getenv("ROBLOX_CLIENT_ID", "").strip()
+ROBLOX_CLIENT_SECRET = os.getenv("ROBLOX_CLIENT_SECRET", "").strip()
+ROBLOX_REDIRECT_URI = os.getenv("ROBLOX_REDIRECT_URI", "").strip()
+OAUTH_WEB_PORT = env_int("OAUTH_WEB_PORT", env_int("PORT", 8080))
 
 # Palette sampled from the supplied ZTech "Z" reference:
 # blue -> violet -> pink -> warm orange, on a lavender background.
@@ -420,6 +433,26 @@ class Database:
                     closed_at TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_tickets_user_status ON tickets(user_id, status);
+                CREATE TABLE IF NOT EXISTS roblox_accounts (
+                    discord_user_id INTEGER PRIMARY KEY,
+                    roblox_user_id TEXT NOT NULL UNIQUE,
+                    username TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    profile_url TEXT NOT NULL DEFAULT '',
+                    avatar_url TEXT NOT NULL DEFAULT '',
+                    linked_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS profile_products (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    discord_user_id INTEGER NOT NULL,
+                    product_name TEXT NOT NULL,
+                    added_by INTEGER NOT NULL,
+                    added_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_products_unique
+                    ON profile_products(discord_user_id, product_name COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_profile_products_user
+                    ON profile_products(discord_user_id, id);
                 """
             )
             # Backward-compatible migration: retain the customer's original request
@@ -446,6 +479,64 @@ class Database:
                     "INSERT OR IGNORE INTO categories(key, name_ru, name_en, is_default) VALUES (?, ?, ?, 1)",
                     (key, name_ru, name_en),
                 )
+
+    def roblox_account(self, discord_user_id: int) -> sqlite3.Row | None:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT * FROM roblox_accounts WHERE discord_user_id=?", (discord_user_id,)
+            ).fetchone()
+
+    def save_roblox_account(self, *, discord_user_id: int, roblox_user_id: str,
+                            username: str, display_name: str, profile_url: str,
+                            avatar_url: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """INSERT INTO roblox_accounts
+                   (discord_user_id, roblox_user_id, username, display_name, profile_url, avatar_url, linked_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(discord_user_id) DO UPDATE SET
+                     roblox_user_id=excluded.roblox_user_id, username=excluded.username,
+                     display_name=excluded.display_name, profile_url=excluded.profile_url,
+                     avatar_url=excluded.avatar_url, linked_at=excluded.linked_at""",
+                (discord_user_id, roblox_user_id, username, display_name, profile_url,
+                 avatar_url, now_utc().isoformat()),
+            )
+
+    def unlink_roblox_account(self, discord_user_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM roblox_accounts WHERE discord_user_id=?", (discord_user_id,)
+            )
+            return cur.rowcount > 0
+
+    def add_profile_product(self, discord_user_id: int, product_name: str, added_by: int) -> bool:
+        try:
+            with self.connect() as conn:
+                conn.execute(
+                    "INSERT INTO profile_products(discord_user_id, product_name, added_by, added_at) VALUES (?, ?, ?, ?)",
+                    (discord_user_id, product_name.strip(), added_by, now_utc().isoformat()),
+                )
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def remove_profile_product(self, discord_user_id: int, product_name: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM profile_products WHERE discord_user_id=? AND product_name=? COLLATE NOCASE",
+                (discord_user_id, product_name.strip()),
+            )
+            return cur.rowcount > 0
+
+    def profile_products(self, discord_user_id: int) -> list[sqlite3.Row]:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT * FROM profile_products WHERE discord_user_id=? ORDER BY id ASC",
+                (discord_user_id,),
+            ).fetchall()
+
+    def profile_product_names(self, discord_user_id: int) -> list[str]:
+        return [row["product_name"] for row in self.profile_products(discord_user_id)]
 
     def next_ticket_number(self) -> int:
         """Reserve one globally unique sequence number for every ticket type.
@@ -609,6 +700,8 @@ class ZTechBot(commands.Bot):
         self.flows: dict[int, DMFlow] = {}
         self._runtime_flags: set[str] = set()
         self._presence_index = 0
+        self.roblox_oauth_pending: dict[str, tuple[int, str, float]] = {}
+        self._oauth_runner: web.AppRunner | None = None
 
     async def setup_hook(self) -> None:
         local_names = sorted(command.name for command in self.tree.get_commands())
@@ -631,6 +724,24 @@ class ZTechBot(commands.Bot):
         # Re-register the staff approval buttons for applications still waiting after a restart.
         for row in self.db.pending_tickets():
             self.add_view(ApprovalView(int(row["ticket_no"]), int(row["user_id"]), row["lang"]))
+
+        if ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET and ROBLOX_REDIRECT_URI:
+            app = web.Application(client_max_size=16 * 1024)
+            app["ztech_bot"] = self
+            app.router.add_get("/roblox/callback", roblox_oauth_callback)
+            self._oauth_runner = web.AppRunner(app, access_log=None)
+            await self._oauth_runner.setup()
+            site = web.TCPSite(self._oauth_runner, host="0.0.0.0", port=OAUTH_WEB_PORT)
+            await site.start()
+            log.info("Roblox OAuth callback server listening on port %s", OAUTH_WEB_PORT)
+        else:
+            log.warning("Roblox OAuth is not configured; /link will explain required environment variables.")
+
+    async def close(self) -> None:
+        if self._oauth_runner is not None:
+            await self._oauth_runner.cleanup()
+            self._oauth_runner = None
+        await super().close()
 
     async def on_ready(self) -> None:
         log.info("ZTech bot ready as %s (%s)", self.user, self.user.id if self.user else "unknown")
@@ -855,6 +966,154 @@ class ZTechBot(commands.Bot):
 
 
 bot = ZTechBot()
+
+
+async def roblox_oauth_callback(request: web.Request) -> web.Response:
+    """Complete Roblox OAuth and bind the verified Roblox identity to Discord."""
+    client: ZTechBot = request.app["ztech_bot"]
+    state = request.query.get("state", "")
+    code = request.query.get("code", "")
+    error = request.query.get("error_description") or request.query.get("error")
+    pending = client.roblox_oauth_pending.pop(state, None) if state else None
+    if error:
+        return web.Response(text="Roblox authorization was cancelled. You can close this page and try /link again.", content_type="text/plain", status=400)
+    if not code or not pending:
+        return web.Response(text="This Roblox link request is missing or expired. Return to Discord and use /link again.", content_type="text/plain", status=400)
+
+    discord_user_id, code_verifier, expires_at = pending
+    if time.time() > expires_at:
+        return web.Response(text="This Roblox link request expired. Return to Discord and use /link again.", content_type="text/plain", status=400)
+
+    timeout = aiohttp.ClientTimeout(total=20)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            token_payload = {
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": ROBLOX_CLIENT_ID,
+                "client_secret": ROBLOX_CLIENT_SECRET,
+                "redirect_uri": ROBLOX_REDIRECT_URI,
+                "code_verifier": code_verifier,
+            }
+            async with session.post(
+                "https://apis.roblox.com/oauth/v1/token", data=token_payload
+            ) as response:
+                token_data = await response.json(content_type=None)
+                if response.status >= 400 or not token_data.get("access_token"):
+                    log.warning("Roblox OAuth token exchange failed: HTTP %s", response.status)
+                    return web.Response(text="Roblox authorization could not be completed. Please return to Discord and try /link again.", content_type="text/plain", status=400)
+
+            headers = {"Authorization": f"Bearer {token_data['access_token']}"}
+            async with session.get(
+                "https://apis.roblox.com/oauth/v1/userinfo", headers=headers
+            ) as response:
+                user_data = await response.json(content_type=None)
+                if response.status >= 400 or not user_data.get("sub"):
+                    log.warning("Roblox userinfo request failed: HTTP %s", response.status)
+                    return web.Response(text="Roblox did not return a profile. Please try /link again.", content_type="text/plain", status=400)
+
+        roblox_user_id = str(user_data["sub"])
+        username = str(user_data.get("preferred_username") or user_data.get("nickname") or user_data.get("name") or roblox_user_id)[:100]
+        display_name = str(user_data.get("name") or user_data.get("nickname") or username)[:100]
+        profile_url = str(user_data.get("profile") or f"https://www.roblox.com/users/{roblox_user_id}/profile")[:500]
+        avatar_url = str(user_data.get("picture") or "")[:1000]
+        client.db.save_roblox_account(
+            discord_user_id=discord_user_id, roblox_user_id=roblox_user_id,
+            username=username, display_name=display_name,
+            profile_url=profile_url, avatar_url=avatar_url,
+        )
+    except sqlite3.IntegrityError:
+        return web.Response(text="This Roblox account is already linked to another Discord account. If this is an error, contact ZTech staff.", content_type="text/plain", status=409)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError):
+        log.exception("Roblox OAuth callback failed")
+        return web.Response(text="A temporary error occurred while connecting Roblox. Please return to Discord and try again.", content_type="text/plain", status=502)
+
+    try:
+        user = client.get_user(discord_user_id) or await client.fetch_user(discord_user_id)
+        embed = make_embed(
+            "en", "Roblox account connected",
+            f"Your Roblox account **{discord.utils.escape_markdown(username)}** has been successfully linked to your Discord profile.",
+            color=ZTECH_PALETTE["blue"],
+        )
+        await user.send(embed=embed)
+    except (discord.HTTPException, discord.NotFound):
+        pass
+    return web.Response(
+        text="Roblox account connected successfully. You can return to Discord and use /profile.",
+        content_type="text/plain",
+    )
+
+
+class OAuthLinkView(discord.ui.View):
+    def __init__(self, url: str) -> None:
+        super().__init__(timeout=300)
+        self.add_item(discord.ui.Button(label="Connect Roblox Account", style=discord.ButtonStyle.link, url=url))
+
+
+def build_profile_embed(member: discord.Member | discord.User, roblox: sqlite3.Row | None,
+                        products: list[sqlite3.Row], page: int) -> discord.Embed:
+    page_size = 8
+    page_count = max(1, (len(products) + page_size - 1) // page_size)
+    page = max(0, min(page, page_count - 1))
+    embed = discord.Embed(
+        title=f"Profile of {member.display_name}"[:256],
+        color=BRAND_COLOR, timestamp=now_utc(),
+    )
+    if BRAND_LOGO_URL:
+        embed.set_author(name="ZTech Customer Profile", icon_url=BRAND_LOGO_URL)
+    else:
+        embed.set_author(name="ZTech Customer Profile")
+    embed.add_field(name="Roblox", value=(
+        f"[{discord.utils.escape_markdown(roblox['username'])}]({roblox['profile_url']})"
+        if roblox else "Not connected · use `/link`"
+    ), inline=True)
+    embed.add_field(name="Discord", value=discord.utils.escape_markdown(member.display_name), inline=True)
+    embed.add_field(name="Roblox ID", value=f"`{roblox['roblox_user_id']}`" if roblox else "—", inline=True)
+    embed.add_field(name="Discord ID", value=f"`{member.id}`", inline=True)
+
+    if roblox and roblox["avatar_url"]:
+        embed.set_thumbnail(url=roblox["avatar_url"])
+    elif member.display_avatar:
+        embed.set_thumbnail(url=member.display_avatar.url)
+
+    selected = products[page * page_size:(page + 1) * page_size]
+    if selected:
+        lines = [discord.utils.escape_markdown(row["product_name"]) for row in selected]
+        product_text = "\n".join(lines)
+    else:
+        product_text = "No purchased products have been added yet."
+    embed.add_field(name="Purchased Products", value=product_text[:1024], inline=False)
+    embed.add_field(name="Page", value=f"{page + 1} / {page_count}", inline=False)
+    embed.set_footer(text="ZTech Customer Profile")
+    return embed
+
+
+class ProfileView(discord.ui.View):
+    def __init__(self, member: discord.Member | discord.User, page: int = 0) -> None:
+        super().__init__(timeout=300)
+        self.member = member
+        self.page = page
+        self.page_count = max(1, (len(bot.db.profile_products(member.id)) + 7) // 8)
+        self.previous_button.disabled = page <= 0
+        self.next_button.disabled = page >= self.page_count - 1
+
+    async def update(self, interaction: discord.Interaction, delta: int) -> None:
+        self.page = max(0, min(self.page + delta, self.page_count - 1))
+        products = bot.db.profile_products(self.member.id)
+        roblox = bot.db.roblox_account(self.member.id)
+        self.previous_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= self.page_count - 1
+        await interaction.response.edit_message(
+            embed=build_profile_embed(self.member, roblox, products, self.page), view=self
+        )
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary, emoji="◀")
+    async def previous_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.update(interaction, -1)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary, emoji="▶")
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.update(interaction, 1)
 
 
 class TicketLinkView(discord.ui.View):
@@ -1578,6 +1837,109 @@ async def check_catalog_admin(interaction: discord.Interaction) -> bool:
         await interaction.response.send_message("Set PRODUCTS_ADMIN_CHANNEL_ID first.", ephemeral=True)
         return False
     return True
+
+
+@bot.tree.command(name="profile", description="View your ZTech profile or another member's profile")
+@app_commands.describe(member="The server member whose profile you want to view")
+async def profile_command(interaction: discord.Interaction, member: discord.Member | None = None) -> None:
+    target = member or interaction.user
+    products = bot.db.profile_products(target.id)
+    roblox = bot.db.roblox_account(target.id)
+    view = ProfileView(target)
+    await interaction.response.send_message(
+        embed=build_profile_embed(target, roblox, products, 0), view=view
+    )
+
+
+@bot.tree.command(name="link", description="Connect your Roblox account to your ZTech profile")
+async def link_roblox(interaction: discord.Interaction) -> None:
+    if not (ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET and ROBLOX_REDIRECT_URI):
+        await interaction.response.send_message(
+            "Roblox linking is not configured yet. ZTech staff must configure ROBLOX_CLIENT_ID, "
+            "ROBLOX_CLIENT_SECRET and ROBLOX_REDIRECT_URI in the host environment.", ephemeral=True
+        )
+        return
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    bot.roblox_oauth_pending[state] = (interaction.user.id, verifier, time.time() + 600)
+    # Expired states are discarded whenever a new authorization is requested.
+    bot.roblox_oauth_pending = {key: value for key, value in bot.roblox_oauth_pending.items() if value[2] > time.time()}
+    params = {
+        "client_id": ROBLOX_CLIENT_ID,
+        "redirect_uri": ROBLOX_REDIRECT_URI,
+        "scope": "openid profile",
+        "response_type": "code",
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    url = "https://apis.roblox.com/oauth/v1/authorize?" + urlencode(params)
+    embed = make_embed(
+        "en", "Connect your Roblox account",
+        "Press the button below to authorize ZTech through Roblox. Your Roblox password is never shared with ZTech. "
+        "This authorization link expires in 10 minutes.",
+    )
+    await interaction.response.send_message(embed=embed, view=OAuthLinkView(url), ephemeral=True)
+
+
+@bot.tree.command(name="unlink", description="Disconnect your Roblox account from your ZTech profile")
+async def unlink_roblox(interaction: discord.Interaction) -> None:
+    removed = bot.db.unlink_roblox_account(interaction.user.id)
+    message = (
+        "Your Roblox account has been disconnected from your ZTech profile."
+        if removed else "Your Discord profile does not currently have a linked Roblox account."
+    )
+    await interaction.response.send_message(message, ephemeral=True)
+
+
+@bot.tree.command(name="profile_product_add", description="Add a purchased product to a member's ZTech profile (Staff)")
+@app_commands.describe(member="Member who purchased the product", product="Product name to add to their profile")
+async def profile_product_add(interaction: discord.Interaction, member: discord.Member, product: str) -> None:
+    if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
+        await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
+        return
+    product = safe_text(product, 100).strip()
+    if not product:
+        await interaction.response.send_message("Enter a product name.", ephemeral=True)
+        return
+    added = bot.db.add_profile_product(member.id, product, interaction.user.id)
+    if added:
+        await interaction.response.send_message(
+            f"Added **{discord.utils.escape_markdown(product)}** to {member.mention}'s ZTech profile.", ephemeral=True
+        )
+    else:
+        await interaction.response.send_message(
+            f"**{discord.utils.escape_markdown(product)}** is already listed in {member.mention}'s profile.", ephemeral=True
+        )
+
+
+@bot.tree.command(name="profile_product_remove", description="Remove a purchased product from a member's ZTech profile (Staff)")
+@app_commands.describe(member="Member whose profile should be updated", product="Existing product entry to remove")
+async def profile_product_remove(interaction: discord.Interaction, member: discord.Member, product: str) -> None:
+    if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
+        await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
+        return
+    removed = bot.db.remove_profile_product(member.id, product)
+    if removed:
+        await interaction.response.send_message(
+            f"Removed **{discord.utils.escape_markdown(product)}** from {member.mention}'s ZTech profile.", ephemeral=True
+        )
+    else:
+        await interaction.response.send_message(
+            f"Could not find **{discord.utils.escape_markdown(product)}** in {member.mention}'s profile.", ephemeral=True
+        )
+
+
+@profile_product_remove.autocomplete("product")
+async def profile_product_remove_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    member_value = getattr(interaction.namespace, "member", None)
+    if not member_value:
+        return []
+    member_id = member_value.id if isinstance(member_value, discord.Member) else int(member_value)
+    needle = current.casefold()
+    names = bot.db.profile_product_names(member_id)
+    return [app_commands.Choice(name=name[:100], value=name) for name in names if not needle or needle in name.casefold()][:25]
 
 
 @bot.tree.command(name="ztech_ping", description="Check whether ZTech support bot commands are available")
