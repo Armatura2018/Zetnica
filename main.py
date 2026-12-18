@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import io
 import logging
 import os
@@ -11,6 +12,7 @@ import secrets
 import sqlite3
 import time
 import unicodedata
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -63,6 +65,13 @@ ROBLOX_CLIENT_ID = os.getenv("ROBLOX_CLIENT_ID", "").strip()
 ROBLOX_CLIENT_SECRET = os.getenv("ROBLOX_CLIENT_SECRET", "").strip()
 ROBLOX_REDIRECT_URI = os.getenv("ROBLOX_REDIRECT_URI", "").strip()
 OAUTH_WEB_PORT = env_int("OAUTH_WEB_PORT", env_int("PORT", 8080))
+# Secure browser downloads. Set DOWNLOAD_PUBLIC_BASE_URL to the public HTTPS
+# origin assigned by Bothost (without a trailing slash), and set a long random
+# DOWNLOAD_SIGNING_SECRET. The web route is served by this same aiohttp app.
+DOWNLOAD_PUBLIC_BASE_URL = os.getenv("DOWNLOAD_PUBLIC_BASE_URL", "").strip().rstrip("/")
+DOWNLOAD_SIGNING_SECRET = os.getenv("DOWNLOAD_SIGNING_SECRET", "").strip()
+DOWNLOAD_LINK_TTL_SECONDS = 300
+MAX_PRODUCT_ZIP_BYTES = 10 * 1024 * 1024
 
 # Palette sampled from the supplied ZTech "Z" reference:
 # blue -> violet -> pink -> warm orange, on a lavender background.
@@ -430,7 +439,8 @@ class Database:
                     status TEXT NOT NULL,
                     channel_base TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    closed_at TEXT NOT NULL DEFAULT ''
+                    closed_at TEXT NOT NULL DEFAULT '',
+                    workflow_status TEXT NOT NULL DEFAULT 'in_progress'
                 );
                 CREATE INDEX IF NOT EXISTS idx_tickets_user_status ON tickets(user_id, status);
                 CREATE TABLE IF NOT EXISTS roblox_accounts (
@@ -449,6 +459,15 @@ class Database:
                     added_by INTEGER NOT NULL,
                     added_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS storage_files (
+                    product_id INTEGER PRIMARY KEY,
+                    stored_path TEXT NOT NULL,
+                    original_filename TEXT NOT NULL,
+                    file_size INTEGER NOT NULL,
+                    uploaded_by INTEGER NOT NULL,
+                    uploaded_at TEXT NOT NULL,
+                    FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE
+                );
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_products_unique
                     ON profile_products(discord_user_id, product_name COLLATE NOCASE);
                 CREATE INDEX IF NOT EXISTS idx_profile_products_user
@@ -463,6 +482,10 @@ class Database:
             if "request_text" not in ticket_columns:
                 conn.execute(
                     "ALTER TABLE tickets ADD COLUMN request_text TEXT NOT NULL DEFAULT ''"
+                )
+            if "workflow_status" not in ticket_columns:
+                conn.execute(
+                    "ALTER TABLE tickets ADD COLUMN workflow_status TEXT NOT NULL DEFAULT 'in_progress'"
                 )
 
             # Backward-compatible migration: products created by older ZTech versions
@@ -537,6 +560,32 @@ class Database:
 
     def profile_product_names(self, discord_user_id: int) -> list[str]:
         return [row["product_name"] for row in self.profile_products(discord_user_id)]
+
+    def user_owns_product(self, discord_user_id: int, product: sqlite3.Row) -> bool:
+        names = {str(product["name_ru"]).casefold(), str(product["name_en"]).casefold()}
+        return any(str(row["product_name"]).strip().casefold() in names
+                   for row in self.profile_products(discord_user_id))
+
+    def storage_file(self, product_id: int) -> sqlite3.Row | None:
+        with self.connect() as conn:
+            return conn.execute("SELECT * FROM storage_files WHERE product_id=?", (product_id,)).fetchone()
+
+    def set_storage_file(self, product_id: int, stored_path: str, filename: str,
+                         file_size: int, uploaded_by: int) -> None:
+        with self.connect() as conn:
+            conn.execute("""INSERT INTO storage_files(product_id, stored_path, original_filename,
+                file_size, uploaded_by, uploaded_at) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(product_id) DO UPDATE SET stored_path=excluded.stored_path,
+                original_filename=excluded.original_filename, file_size=excluded.file_size,
+                uploaded_by=excluded.uploaded_by, uploaded_at=excluded.uploaded_at""",
+                (product_id, stored_path, filename, file_size, uploaded_by, now_utc().isoformat()))
+
+    def remove_storage_file(self, product_id: int) -> sqlite3.Row | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM storage_files WHERE product_id=?", (product_id,)).fetchone()
+            if row:
+                conn.execute("DELETE FROM storage_files WHERE product_id=?", (product_id,))
+            return row
 
     def next_ticket_number(self) -> int:
         """Reserve one globally unique sequence number for every ticket type.
@@ -613,6 +662,10 @@ class Database:
         with self.connect() as conn:
             conn.execute("UPDATE tickets SET status=?, closed_at=? WHERE ticket_no=?",
                          (status, closed_at, number))
+
+    def update_ticket_workflow_status(self, number: int, status: str) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE tickets SET workflow_status=? WHERE ticket_no=?", (status, number))
 
     def list_categories(self) -> list[sqlite3.Row]:
         with self.connect() as conn:
@@ -725,17 +778,23 @@ class ZTechBot(commands.Bot):
         for row in self.db.pending_tickets():
             self.add_view(ApprovalView(int(row["ticket_no"]), int(row["user_id"]), row["lang"]))
 
-        if ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET and ROBLOX_REDIRECT_URI:
+        oauth_enabled = bool(ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET and ROBLOX_REDIRECT_URI)
+        downloads_enabled = bool(DOWNLOAD_PUBLIC_BASE_URL and DOWNLOAD_SIGNING_SECRET)
+        if oauth_enabled or downloads_enabled:
             app = web.Application(client_max_size=16 * 1024)
             app["ztech_bot"] = self
-            app.router.add_get("/roblox/callback", roblox_oauth_callback)
+            if oauth_enabled:
+                app.router.add_get("/roblox/callback", roblox_oauth_callback)
+            if downloads_enabled:
+                app.router.add_get("/download/{token}", download_product_file)
             self._oauth_runner = web.AppRunner(app, access_log=None)
             await self._oauth_runner.setup()
             site = web.TCPSite(self._oauth_runner, host="0.0.0.0", port=OAUTH_WEB_PORT)
             await site.start()
-            log.info("Roblox OAuth callback server listening on port %s", OAUTH_WEB_PORT)
+            log.info("ZTech HTTP endpoints listening on port %s (OAuth=%s, downloads=%s)",
+                     OAUTH_WEB_PORT, oauth_enabled, downloads_enabled)
         else:
-            log.warning("Roblox OAuth is not configured; /link will explain required environment variables.")
+            log.warning("HTTP features disabled: configure Roblox OAuth and/or DOWNLOAD_PUBLIC_BASE_URL + DOWNLOAD_SIGNING_SECRET.")
 
     async def close(self) -> None:
         if self._oauth_runner is not None:
@@ -966,6 +1025,53 @@ class ZTechBot(commands.Bot):
 
 
 bot = ZTechBot()
+
+
+def make_download_token(user_id: int, product_id: int, expires_at: int) -> str:
+    payload = f"{user_id}.{product_id}.{expires_at}".encode("ascii")
+    signature = hmac_sha256(DOWNLOAD_SIGNING_SECRET, payload)
+    payload_part = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    signature_part = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+    return payload_part + "." + signature_part
+
+
+def hmac_sha256(secret: str, payload: bytes) -> bytes:
+    return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).digest()
+
+
+async def download_product_file(request: web.Request) -> web.StreamResponse:
+    """Serve a short-lived, signed ZIP URL after rechecking the purchaser's license."""
+    if not DOWNLOAD_SIGNING_SECRET:
+        raise web.HTTPServiceUnavailable(text="Downloads are not configured.")
+    token = request.match_info.get("token", "")
+    try:
+        payload_part, signature_part = token.split(".", 1)
+        payload = base64.urlsafe_b64decode(payload_part + "=" * (-len(payload_part) % 4))
+        signature = base64.urlsafe_b64decode(signature_part + "=" * (-len(signature_part) % 4))
+        if not hmac.compare_digest(signature, hmac_sha256(DOWNLOAD_SIGNING_SECRET, payload)):
+            raise ValueError("bad signature")
+        user_raw, product_raw, expires_raw = payload.decode("ascii").split(".")
+        user_id, product_id, expires_at = int(user_raw), int(product_raw), int(expires_raw)
+        if expires_at < int(time.time()) or expires_at > int(time.time()) + DOWNLOAD_LINK_TTL_SECONDS + 30:
+            raise ValueError("expired token")
+    except Exception:
+        raise web.HTTPForbidden(text="This download link is invalid or expired.")
+
+    product = bot.db.product_by_id(product_id)
+    stored = bot.db.storage_file(product_id)
+    if product is None or stored is None or not bot.db.user_owns_product(user_id, product):
+        raise web.HTTPForbidden(text="No active license was found for this download.")
+    file_path = Path(stored["stored_path"]).resolve()
+    storage_root = (Path(os.getenv("DATA_DIR", "/app/data")) / "storage").resolve()
+    if storage_root not in file_path.parents or not file_path.is_file():
+        raise web.HTTPNotFound(text="The product file is not available.")
+    safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", str(stored["original_filename"]))[:120] or "product.zip"
+    return web.FileResponse(path=file_path, headers={
+        "Content-Type": "application/zip",
+        "Content-Disposition": f'attachment; filename="{safe_name}"',
+        "Cache-Control": "no-store, private",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 async def roblox_oauth_callback(request: web.Request) -> web.Response:
@@ -2147,6 +2253,235 @@ class CloseConfirmView(discord.ui.View):
         await bot.notify_user(int(row["user_id"]), lang, user_embed)
         bot.flows.pop(int(row["user_id"]), None)
         await interaction.response.edit_message(content=tr(lang, "command_closed"), embed=None, view=None)
+
+
+class RetrieveProductSelect(discord.ui.Select):
+    def __init__(self, owner_id: int, products: list[sqlite3.Row], lang: str):
+        self.owner_id = owner_id
+        self.lang = lang
+        options = [discord.SelectOption(
+            label=(row["name_ru"] if lang == "ru" else row["name_en"])[:100],
+            value=str(row["id"]),
+        ) for row in products[:25]]
+        super().__init__(placeholder="Выберите товар / Select a product", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=True)
+            return
+        product_id = int(self.values[0])
+        product = bot.db.product_by_id(product_id)
+        if product is None or not bot.db.user_owns_product(self.owner_id, product):
+            await interaction.response.send_message("Лицензия на этот товар не найдена. / No license found.", ephemeral=True)
+            return
+        stored = bot.db.storage_file(product_id)
+        if stored is None:
+            await interaction.response.send_message("Файл этого товара ещё не загружен командой поддержки. / The file has not been uploaded yet.", ephemeral=True)
+            return
+        if not DOWNLOAD_PUBLIC_BASE_URL or not DOWNLOAD_SIGNING_SECRET:
+            await interaction.response.send_message("Загрузка пока не настроена на хостинге. / Downloads are not configured on the host yet.", ephemeral=True)
+            return
+        expires = int(time.time()) + DOWNLOAD_LINK_TTL_SECONDS
+        token = make_download_token(self.owner_id, product_id, expires)
+        url = f"{DOWNLOAD_PUBLIC_BASE_URL}/download/{token}"
+        view = discord.ui.View(timeout=DOWNLOAD_LINK_TTL_SECONDS)
+        view.add_item(discord.ui.Button(label="Скачать ZIP / Download ZIP", style=discord.ButtonStyle.link, url=url))
+        await interaction.response.send_message(
+            f"Ссылка действует 5 минут. Её можно запросить снова через `/retrieve`.\n"
+            f"This link expires in 5 minutes. Run `/retrieve` again for another link.",
+            view=view, ephemeral=True,
+        )
+
+
+class RetrieveCategorySelect(discord.ui.Select):
+    def __init__(self, owner_id: int, categories: list[sqlite3.Row], lang: str):
+        self.owner_id = owner_id
+        self.lang = lang
+        options = [discord.SelectOption(label=(row["name_ru"] if lang == "ru" else row["name_en"])[:100], value=row["key"])
+                   for row in categories[:25]]
+        super().__init__(placeholder="Выберите категорию / Select a category", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=True)
+            return
+        products = [p for p in bot.db.list_products(self.values[0])
+                    if bot.db.user_owns_product(self.owner_id, p)]
+        products = [p for p in products if bot.db.storage_file(int(p["id"])) is not None]
+        if not products:
+            await interaction.response.send_message("В этой категории нет доступных вам файлов. / No downloadable licensed files in this category.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "Выберите купленный товар. / Select your purchased product.",
+            view=RetrieveProductView(self.owner_id, products, self.lang), ephemeral=True,
+        )
+
+
+class RetrieveCategoryView(discord.ui.View):
+    def __init__(self, owner_id: int, categories: list[sqlite3.Row], lang: str):
+        super().__init__(timeout=180)
+        self.add_item(RetrieveCategorySelect(owner_id, categories, lang))
+
+
+class RetrieveProductView(discord.ui.View):
+    def __init__(self, owner_id: int, products: list[sqlite3.Row], lang: str):
+        super().__init__(timeout=180)
+        self.add_item(RetrieveProductSelect(owner_id, products, lang))
+
+
+@bot.tree.command(name="retrieve", description="Get a secure download link for a product you own")
+async def retrieve_command(interaction: discord.Interaction) -> None:
+    lang = "ru" if str(interaction.locale).lower().startswith("ru") else "en"
+    categories = bot.db.list_categories()
+    if not categories:
+        await interaction.response.send_message("Каталог пока пуст. / The catalog is empty.", ephemeral=True)
+        return
+    if not DOWNLOAD_PUBLIC_BASE_URL or not DOWNLOAD_SIGNING_SECRET:
+        await interaction.response.send_message(
+            "Загрузка пока не настроена. Администратор должен задать DOWNLOAD_PUBLIC_BASE_URL и DOWNLOAD_SIGNING_SECRET на хостинге.",
+            ephemeral=True,
+        )
+        return
+    await interaction.response.send_message(
+        "Выберите категорию товара. / Select a product category.",
+        view=RetrieveCategoryView(interaction.user.id, categories, lang), ephemeral=True,
+    )
+
+
+@bot.tree.command(name="storage_add", description="Upload or replace a product ZIP file (Staff)")
+@app_commands.describe(product_id="ID from the product catalog", file="ZIP archive, maximum 10 MB")
+async def storage_add_command(interaction: discord.Interaction, product_id: int, file: discord.Attachment) -> None:
+    if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
+        await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
+        return
+    product = bot.db.product_by_id(product_id)
+    if product is None:
+        await interaction.response.send_message("Product ID not found. Use the catalog product ID.", ephemeral=True)
+        return
+    if not file.filename.lower().endswith(".zip") or file.size > MAX_PRODUCT_ZIP_BYTES:
+        await interaction.response.send_message("Only ZIP files up to 10 MB are accepted.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        data = await file.read()
+        if len(data) > MAX_PRODUCT_ZIP_BYTES or not zipfile.is_zipfile(io.BytesIO(data)):
+            await interaction.followup.send("The attachment is not a valid ZIP file or exceeds 10 MB.", ephemeral=True)
+            return
+        storage_dir = Path(os.getenv("DATA_DIR", "/app/data")) / "storage"
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        target = storage_dir / f"product_{product_id}.zip"
+        temp = target.with_suffix(".zip.tmp")
+        temp.write_bytes(data)
+        temp.replace(target)
+        bot.db.set_storage_file(product_id, str(target.resolve()), file.filename, len(data), interaction.user.id)
+        await interaction.followup.send(
+            f"ZIP saved for **{product['name_en']}** (ID {product_id}), {len(data):,} bytes. Existing file replaced.",
+            ephemeral=True,
+        )
+    except Exception:
+        log.exception("Failed to save product ZIP for product_id=%s", product_id)
+        await interaction.followup.send("Could not save the ZIP. Check persistent storage permissions and logs.", ephemeral=True)
+
+
+@storage_add_command.autocomplete("product_id")
+async def storage_add_product_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[int]]:
+    if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
+        return []
+    matches: list[app_commands.Choice[int]] = []
+    for category in bot.db.list_categories():
+        for product in bot.db.list_products(category["key"]):
+            label = f"{product['name_en']} (ID {product['id']})"
+            if current.casefold() in label.casefold():
+                matches.append(app_commands.Choice(name=label[:100], value=int(product["id"])))
+                if len(matches) >= 25:
+                    return matches
+    return matches
+
+
+@bot.tree.command(name="storage_remove", description="Remove a product ZIP file (Staff)")
+async def storage_remove_command(interaction: discord.Interaction, product_id: int) -> None:
+    if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
+        await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
+        return
+    row = bot.db.remove_storage_file(product_id)
+    if row is None:
+        await interaction.response.send_message("No stored ZIP found for that product ID.", ephemeral=True)
+        return
+    try:
+        Path(row["stored_path"]).unlink(missing_ok=True)
+    except OSError:
+        log.exception("Could not remove stored ZIP for product_id=%s", product_id)
+    await interaction.response.send_message(f"Stored ZIP for product ID {product_id} removed.", ephemeral=True)
+
+
+@bot.tree.command(name="storage_list", description="List product ZIP files in storage (Staff)")
+async def storage_list_command(interaction: discord.Interaction) -> None:
+    if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
+        await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
+        return
+    with bot.db.connect() as conn:
+        rows = conn.execute("""SELECT p.id, p.name_en, s.original_filename, s.file_size
+            FROM storage_files s JOIN products p ON p.id=s.product_id ORDER BY p.name_en COLLATE NOCASE""").fetchall()
+    if not rows:
+        await interaction.response.send_message("Storage is empty.", ephemeral=True)
+        return
+    lines = [f"**ID {r['id']} — {r['name_en']}** · {r['original_filename']} · {r['file_size']:,} bytes" for r in rows]
+    await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
+
+
+WORKFLOW_STATUSES = {
+    "awaiting_payment": ("Ждёт оплаты", "Awaiting payment"),
+    "in_progress": ("Принят в работу", "In progress"),
+    "completing": ("Завершаем", "Being completed"),
+    "completed": ("Выполнен", "Completed"),
+}
+
+
+def workflow_status_text(key: str) -> str:
+    ru, en = WORKFLOW_STATUSES.get(key, WORKFLOW_STATUSES["in_progress"])
+    return f"{ru} / {en}"
+
+
+@bot.tree.command(name="ticket_status", description="Change the customer-facing workflow status of this ticket (Staff)")
+@app_commands.choices(status=[
+    app_commands.Choice(name="Ждёт оплаты / Awaiting payment", value="awaiting_payment"),
+    app_commands.Choice(name="Принят в работу / In progress", value="in_progress"),
+    app_commands.Choice(name="Завершаем / Being completed", value="completing"),
+    app_commands.Choice(name="Выполнен / Completed", value="completed"),
+])
+async def ticket_status_command(interaction: discord.Interaction, status: str) -> None:
+    if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
+        await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
+        return
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("Use this command inside a ticket channel.", ephemeral=True)
+        return
+    ticket = bot.db.ticket_by_channel(interaction.channel.id)
+    if ticket is None:
+        await interaction.response.send_message("This channel is not a ZTech ticket.", ephemeral=True)
+        return
+    if status not in WORKFLOW_STATUSES:
+        await interaction.response.send_message("Unknown workflow status.", ephemeral=True)
+        return
+    bot.db.update_ticket_workflow_status(int(ticket["ticket_no"]), status)
+    label = workflow_status_text(status)
+    embed = make_embed(ticket["lang"], f"Ticket #{int(ticket['ticket_no']):04d} · Status", f"Current status: **{label}**")
+    await interaction.channel.send(embed=embed)
+    await interaction.response.send_message(f"Ticket status updated: **{label}**", ephemeral=True)
+    await bot.notify_user(int(ticket["user_id"]), ticket["lang"], embed, interaction.channel)
+
+
+@bot.tree.command(name="ticket_status_view", description="View the current status of this ticket")
+async def ticket_status_view_command(interaction: discord.Interaction) -> None:
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("Use this command inside your ticket channel.", ephemeral=True)
+        return
+    ticket = bot.db.ticket_by_channel(interaction.channel.id)
+    if ticket is None or int(ticket["user_id"]) != interaction.user.id:
+        await interaction.response.send_message("This ticket does not belong to you.", ephemeral=True)
+        return
+    label = workflow_status_text(ticket["workflow_status"] if "workflow_status" in ticket.keys() else "in_progress")
+    await interaction.response.send_message(f"**Ticket #{int(ticket['ticket_no']):04d}**\nCurrent status: **{label}**", ephemeral=True)
 
 
 @bot.tree.command(name="close", description="Close this ZTech ticket")
