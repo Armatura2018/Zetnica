@@ -2358,14 +2358,40 @@ async def storage_add_command(interaction: discord.Interaction, product_id: int,
     if product is None:
         await interaction.response.send_message("Product ID not found. Use the catalog product ID.", ephemeral=True)
         return
-    if not file.filename.lower().endswith(".zip") or file.size > MAX_PRODUCT_ZIP_BYTES:
-        await interaction.response.send_message("Only ZIP files up to 10 MB are accepted.", ephemeral=True)
+    # Discord attachment names can contain trailing whitespace; normalize the
+    # name before checking the extension and report the exact rejection reason.
+    upload_name = Path(file.filename or "").name.strip()
+    upload_size = int(file.size or 0)
+    if not upload_name.casefold().endswith(".zip"):
+        await interaction.response.send_message(
+            f"This file was rejected because its filename does not end in .zip. "
+            f"Received filename: `{upload_name or '(empty)'}`. "
+            "Rename the archive so the filename ends with `.zip` and try again.",
+            ephemeral=True,
+        )
+        return
+    if upload_size > MAX_PRODUCT_ZIP_BYTES:
+        await interaction.response.send_message(
+            f"This file was rejected because Discord reports its size as "
+            f"{upload_size / (1024 * 1024):.2f} MB; the limit is 10 MB.",
+            ephemeral=True,
+        )
         return
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
         data = await file.read()
-        if len(data) > MAX_PRODUCT_ZIP_BYTES or not zipfile.is_zipfile(io.BytesIO(data)):
-            await interaction.followup.send("The attachment is not a valid ZIP file or exceeds 10 MB.", ephemeral=True)
+        if len(data) > MAX_PRODUCT_ZIP_BYTES:
+            await interaction.followup.send(
+                f"The downloaded attachment is {len(data) / (1024 * 1024):.2f} MB; the limit is 10 MB.",
+                ephemeral=True,
+            )
+            return
+        if not zipfile.is_zipfile(io.BytesIO(data)):
+            await interaction.followup.send(
+                "The file has a .zip name but its contents are not a valid ZIP archive. "
+                "Please create/export it as a ZIP archive and upload it again.",
+                ephemeral=True,
+            )
             return
         storage_dir = Path(os.getenv("DATA_DIR", "/app/data")) / "storage"
         storage_dir.mkdir(parents=True, exist_ok=True)
