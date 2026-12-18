@@ -1067,7 +1067,8 @@ async def download_product_file(request: web.Request) -> web.StreamResponse:
         raise web.HTTPNotFound(text="The product file is not available.")
     safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", str(stored["original_filename"]))[:120] or "product.zip"
     return web.FileResponse(path=file_path, headers={
-        "Content-Type": "application/zip",
+        "Content-Type": ("application/zip" if Path(safe_name).suffix.casefold() == ".zip"
+                         else "application/vnd.rar"),
         "Content-Disposition": f'attachment; filename="{safe_name}"',
         "Cache-Control": "no-store, private",
         "X-Content-Type-Options": "nosniff",
@@ -2348,8 +2349,8 @@ async def retrieve_command(interaction: discord.Interaction) -> None:
     )
 
 
-@bot.tree.command(name="storage_add", description="Upload or replace a product ZIP file (Staff)")
-@app_commands.describe(product_id="ID from the product catalog", file="ZIP archive, maximum 10 MB")
+@bot.tree.command(name="storage_add", description="Upload or replace a product ZIP/RAR file (Staff)")
+@app_commands.describe(product_id="ID from the product catalog", file="ZIP or RAR archive, maximum 10 MB")
 async def storage_add_command(interaction: discord.Interaction, product_id: int, file: discord.Attachment) -> None:
     if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
         await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
@@ -2362,11 +2363,12 @@ async def storage_add_command(interaction: discord.Interaction, product_id: int,
     # name before checking the extension and report the exact rejection reason.
     upload_name = Path(file.filename or "").name.strip()
     upload_size = int(file.size or 0)
-    if not upload_name.casefold().endswith(".zip"):
+    suffix = Path(upload_name).suffix.casefold()
+    if suffix not in {".zip", ".rar"}:
         await interaction.response.send_message(
-            f"This file was rejected because its filename does not end in .zip. "
+            f"This file was rejected because its extension is not supported. "
             f"Received filename: `{upload_name or '(empty)'}`. "
-            "Rename the archive so the filename ends with `.zip` and try again.",
+            "Please upload a `.zip` or `.rar` archive.",
             ephemeral=True,
         )
         return
@@ -2386,27 +2388,38 @@ async def storage_add_command(interaction: discord.Interaction, product_id: int,
                 ephemeral=True,
             )
             return
-        if not zipfile.is_zipfile(io.BytesIO(data)):
+        if suffix == ".zip":
+            valid_archive = zipfile.is_zipfile(io.BytesIO(data))
+        else:
+            # RAR4 and RAR5 signatures. We preserve the archive as uploaded;
+            # extraction is not performed by the bot.
+            valid_archive = data.startswith(b"Rar!\\x1a\\x07\\x00") or data.startswith(b"Rar!\\x1a\\x07\\x01\\x00")
+        if not valid_archive:
             await interaction.followup.send(
-                "The file has a .zip name but its contents are not a valid ZIP archive. "
-                "Please create/export it as a ZIP archive and upload it again.",
+                f"The file has a {suffix} name but its contents do not look like a valid {suffix[1:].upper()} archive. "
+                "Please upload the original archive without renaming its extension.",
                 ephemeral=True,
             )
             return
         storage_dir = Path(os.getenv("DATA_DIR", "/app/data")) / "storage"
         storage_dir.mkdir(parents=True, exist_ok=True)
-        target = storage_dir / f"product_{product_id}.zip"
-        temp = target.with_suffix(".zip.tmp")
+        target = storage_dir / f"product_{product_id}{suffix}"
+        temp = target.with_name(target.name + ".tmp")
         temp.write_bytes(data)
         temp.replace(target)
-        bot.db.set_storage_file(product_id, str(target.resolve()), file.filename, len(data), interaction.user.id)
+        # Remove a previous archive if its extension differs.
+        for old_suffix in (".zip", ".rar"):
+            old_path = storage_dir / f"product_{product_id}{old_suffix}"
+            if old_path != target:
+                old_path.unlink(missing_ok=True)
+        bot.db.set_storage_file(product_id, str(target.resolve()), upload_name, len(data), interaction.user.id)
         await interaction.followup.send(
-            f"ZIP saved for **{product['name_en']}** (ID {product_id}), {len(data):,} bytes. Existing file replaced.",
+            f"{suffix[1:].upper()} saved for **{product['name_en']}** (ID {product_id}), {len(data):,} bytes. Existing file replaced.",
             ephemeral=True,
         )
     except Exception:
         log.exception("Failed to save product ZIP for product_id=%s", product_id)
-        await interaction.followup.send("Could not save the ZIP. Check persistent storage permissions and logs.", ephemeral=True)
+        await interaction.followup.send("Could not save the archive. Check persistent storage permissions and logs.", ephemeral=True)
 
 
 @storage_add_command.autocomplete("product_id")
@@ -2424,7 +2437,7 @@ async def storage_add_product_autocomplete(interaction: discord.Interaction, cur
     return matches
 
 
-@bot.tree.command(name="storage_remove", description="Remove a product ZIP file (Staff)")
+@bot.tree.command(name="storage_remove", description="Remove a product ZIP/RAR file (Staff)")
 async def storage_remove_command(interaction: discord.Interaction, product_id: int) -> None:
     if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
         await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
@@ -2440,7 +2453,7 @@ async def storage_remove_command(interaction: discord.Interaction, product_id: i
     await interaction.response.send_message(f"Stored ZIP for product ID {product_id} removed.", ephemeral=True)
 
 
-@bot.tree.command(name="storage_list", description="List product ZIP files in storage (Staff)")
+@bot.tree.command(name="storage_list", description="List product ZIP/RAR files in storage (Staff)")
 async def storage_list_command(interaction: discord.Interaction) -> None:
     if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
         await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
