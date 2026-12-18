@@ -2000,53 +2000,86 @@ async def unlink_roblox(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(message, ephemeral=True)
 
 
-@bot.tree.command(name="profile_product_add", description="Add a purchased product to a member's ZTech profile (Staff)")
-@app_commands.describe(member="Member who purchased the product", product="Product name to add to their profile")
-async def profile_product_add(interaction: discord.Interaction, member: discord.Member, product: str) -> None:
+@bot.tree.command(name="license_give", description="Give a product license to a member (Moderators)")
+@app_commands.describe(member="Member receiving the license", product_id="Product from the catalog")
+async def license_give(interaction: discord.Interaction, member: discord.Member, product_id: int) -> None:
     if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
         await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
         return
-    product = safe_text(product, 100).strip()
-    if not product:
-        await interaction.response.send_message("Enter a product name.", ephemeral=True)
+    product = bot.db.product_by_id(product_id)
+    if product is None:
+        await interaction.response.send_message("Product ID not found. Choose a product from the catalog.", ephemeral=True)
         return
-    added = bot.db.add_profile_product(member.id, product, interaction.user.id)
+    # Store the canonical English catalog name. /retrieve matches both RU and EN names.
+    product_name = str(product["name_en"]).strip()
+    added = bot.db.add_profile_product(member.id, product_name, interaction.user.id)
     if added:
         await interaction.response.send_message(
-            f"Added **{discord.utils.escape_markdown(product)}** to {member.mention}'s ZTech profile.", ephemeral=True
+            f"License **{discord.utils.escape_markdown(product_name)}** (ID {product_id}) granted to {member.mention}.",
+            ephemeral=True,
         )
     else:
         await interaction.response.send_message(
-            f"**{discord.utils.escape_markdown(product)}** is already listed in {member.mention}'s profile.", ephemeral=True
+            f"{member.mention} already has a license for **{discord.utils.escape_markdown(product_name)}**.",
+            ephemeral=True,
         )
 
 
-@bot.tree.command(name="profile_product_remove", description="Remove a purchased product from a member's ZTech profile (Staff)")
-@app_commands.describe(member="Member whose profile should be updated", product="Existing product entry to remove")
-async def profile_product_remove(interaction: discord.Interaction, member: discord.Member, product: str) -> None:
+@license_give.autocomplete("product_id")
+async def license_give_product_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[int]]:
+    if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
+        return []
+    needle = current.casefold()
+    matches: list[app_commands.Choice[int]] = []
+    for category in bot.db.list_categories():
+        for product in bot.db.list_products(category["key"]):
+            label = f"{product['name_en']} (ID {product['id']})"
+            if needle in label.casefold():
+                matches.append(app_commands.Choice(name=label[:100], value=int(product["id"])))
+                if len(matches) >= 25:
+                    return matches
+    return matches
+
+
+@bot.tree.command(name="license_take", description="Remove a product license from a member (Moderators)")
+@app_commands.describe(member="Member losing the license", product_id="Product from the catalog")
+async def license_take(interaction: discord.Interaction, member: discord.Member, product_id: int) -> None:
     if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
         await interaction.response.send_message(tr("en", "admin_only"), ephemeral=True)
         return
-    removed = bot.db.remove_profile_product(member.id, product)
-    if removed:
+    product = bot.db.product_by_id(product_id)
+    if product is None:
+        await interaction.response.send_message("Product ID not found. Choose a product from the catalog.", ephemeral=True)
+        return
+    # Remove either catalog-language spelling to support licenses created by older commands.
+    removed_en = bot.db.remove_profile_product(member.id, str(product["name_en"]))
+    removed_ru = bot.db.remove_profile_product(member.id, str(product["name_ru"]))
+    if removed_en or removed_ru:
         await interaction.response.send_message(
-            f"Removed **{discord.utils.escape_markdown(product)}** from {member.mention}'s ZTech profile.", ephemeral=True
+            f"License **{discord.utils.escape_markdown(str(product['name_en']))}** (ID {product_id}) removed from {member.mention}.",
+            ephemeral=True,
         )
     else:
         await interaction.response.send_message(
-            f"Could not find **{discord.utils.escape_markdown(product)}** in {member.mention}'s profile.", ephemeral=True
+            f"{member.mention} does not have a license for **{discord.utils.escape_markdown(str(product['name_en']))}**.",
+            ephemeral=True,
         )
 
 
-@profile_product_remove.autocomplete("product")
-async def profile_product_remove_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-    member_value = getattr(interaction.namespace, "member", None)
-    if not member_value:
+@license_take.autocomplete("product_id")
+async def license_take_product_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[int]]:
+    if not isinstance(interaction.user, discord.Member) or not bot.has_staff_role(interaction.user):
         return []
-    member_id = member_value.id if isinstance(member_value, discord.Member) else int(member_value)
     needle = current.casefold()
-    names = bot.db.profile_product_names(member_id)
-    return [app_commands.Choice(name=name[:100], value=name) for name in names if not needle or needle in name.casefold()][:25]
+    matches: list[app_commands.Choice[int]] = []
+    for category in bot.db.list_categories():
+        for product in bot.db.list_products(category["key"]):
+            label = f"{product['name_en']} (ID {product['id']})"
+            if needle in label.casefold():
+                matches.append(app_commands.Choice(name=label[:100], value=int(product["id"])))
+                if len(matches) >= 25:
+                    return matches
+    return matches
 
 
 @bot.tree.command(name="ztech_ping", description="Check whether ZTech support bot commands are available")
