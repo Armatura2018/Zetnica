@@ -2328,23 +2328,66 @@ class RetrieveProductSelect(discord.ui.Select):
         if bot.user is None:
             await interaction.response.send_message("Бот ещё запускается. Попробуйте позже.", ephemeral=True)
             return
+        if not DOWNLOAD_PUBLIC_BASE_URL or not DOWNLOAD_SIGNING_SECRET:
+            await interaction.response.edit_message(
+                content=(
+                    "Лицензия подтверждена, но скачивание пока не настроено на хостинге. "
+                    "Администратору нужно задать DOWNLOAD_PUBLIC_BASE_URL и DOWNLOAD_SIGNING_SECRET.\n"
+                    "License verified, but downloads are not configured on the host."
+                ), view=None,
+            )
+            return
 
-        # A Discord link button cannot silently open a DM or send a file.
-        # It opens the bot's profile/chat entry; the user can then message it.
-        chat_url = f"https://discord.com/users/{bot.user.id}"
+        # Create the actual DM channel first. The public button then opens that
+        # exact conversation, not the bot profile. Put the signed download URL
+        # in the DM before exposing the conversation link in the server.
+        try:
+            dm_channel = await interaction.user.create_dm()
+            expires_at = int(time.time()) + DOWNLOAD_LINK_TTL_SECONDS
+            token = make_download_token(self.owner_id, product_id, expires_at)
+            download_url = f"{DOWNLOAD_PUBLIC_BASE_URL}/download/{token}"
+            dm_view = discord.ui.View(timeout=None)
+            dm_view.add_item(discord.ui.Button(
+                label="Скачать файл / Download file",
+                style=discord.ButtonStyle.link,
+                url=download_url,
+            ))
+            name = product["name_ru"] if self.lang == "ru" else product["name_en"]
+            await dm_channel.send(
+                content=(
+                    f"Ваш файл **{name}** готов. Ссылка действует 5 минут.\n"
+                    f"Your file **{name}** is ready. This link expires in 5 minutes."
+                ), view=dm_view,
+            )
+        except discord.Forbidden:
+            await interaction.response.edit_message(
+                content=(
+                    "Не удалось написать вам в ЛС: разрешите личные сообщения от участников сервера ZTech "
+                    "и повторите `/retrieve`.\n"
+                    "I couldn't DM you. Enable server-member DMs and run `/retrieve` again."
+                ), view=None,
+            )
+            return
+        except discord.HTTPException:
+            await interaction.response.edit_message(
+                content="Не удалось отправить ссылку в ЛС. Попробуйте позже. / Could not send the DM download link.",
+                view=None,
+            )
+            return
+
+        chat_url = f"https://discord.com/channels/@me/{dm_channel.id}"
         view = discord.ui.View(timeout=None)
         view.add_item(discord.ui.Button(
-            label="Открыть чат с ZTech / Open ZTech chat",
+            label="Открыть чат и скачать / Open chat & download",
             style=discord.ButtonStyle.link,
             url=chat_url,
         ))
         name = product["name_ru"] if self.lang == "ru" else product["name_en"]
         await interaction.response.edit_message(
             content=(
-                f"Лицензия на **{name}** подтверждена. Нажмите кнопку ниже, чтобы открыть чат с ZTech.\n"
-                "License verified. Use the button below to open the ZTech chat."
-            ),
-            view=view,
+                f"Лицензия на **{name}** подтверждена. Ссылка на скачивание уже отправлена вам в личный чат с ZTech.\n"
+                "License verified. The download link has been sent to your private ZTech chat."
+            ), view=view,
         )
 
 
