@@ -802,10 +802,6 @@ class ZTechBot(commands.Bot):
                  OAUTH_WEB_PORT, oauth_enabled, downloads_enabled)
         if not downloads_enabled:
             log.warning("Signed browser downloads are disabled: configure DOWNLOAD_PUBLIC_BASE_URL and DOWNLOAD_SIGNING_SECRET.")
-        print(
-                f"PORT diagnostic: PORT={os.getenv('PORT')}, "
-                f"OAUTH_WEB_PORT={os.getenv('OAUTH_WEB_PORT')}"
-        )
 
     async def close(self) -> None:
         if self._oauth_runner is not None:
@@ -2357,12 +2353,19 @@ class RetrieveProductSelect(discord.ui.Select):
                 url=download_url,
             ))
             name = product["name_ru"] if self.lang == "ru" else product["name_en"]
-            await dm_channel.send(
-                content=(
-                    f"Ваш файл **{name}** готов. Ссылка действует 5 минут.\n"
-                    f"Your file **{name}** is ready. This link expires in 5 minutes."
-                ), view=dm_view,
+            dm_embed = make_embed(
+                self.lang,
+                "Файл готов к скачиванию" if self.lang == "ru" else "Your file is ready",
+                (
+                    f"Ваш товар **{name}** успешно получен. Кнопка ниже откроет безопасную ссылку для скачивания. "
+                    "Ссылка действует 5 минут."
+                    if self.lang == "ru" else
+                    f"Your product **{name}** is ready. Use the button below to open the secure download link. "
+                    "The link expires in 5 minutes."
+                ),
+                footer_text="ZTech • Product delivery",
             )
+            await dm_channel.send(embed=dm_embed, view=dm_view)
         except discord.Forbidden:
             await interaction.response.edit_message(
                 content=(
@@ -2387,12 +2390,19 @@ class RetrieveProductSelect(discord.ui.Select):
             url=chat_url,
         ))
         name = product["name_ru"] if self.lang == "ru" else product["name_en"]
-        await interaction.response.edit_message(
-            content=(
-                f"Лицензия на **{name}** подтверждена. Ссылка на скачивание уже отправлена вам в личный чат с ZTech.\n"
-                "License verified. The download link has been sent to your private ZTech chat."
-            ), view=view,
+        result_embed = make_embed(
+            self.lang,
+            "Товар готов" if self.lang == "ru" else "Product ready",
+            (
+                f"Лицензия на **{name}** подтверждена. Ссылка для скачивания отправлена в ваш личный чат с ZTech. "
+                "Нажмите кнопку ниже, чтобы открыть чат."
+                if self.lang == "ru" else
+                f"The license for **{name}** has been verified. Your download link was sent to your private ZTech chat. "
+                "Click below to open the chat."
+            ),
+            footer_text="ZTech • Product retrieval",
         )
+        await interaction.response.edit_message(content=None, embed=result_embed, view=view)
 
 
 class RetrieveCategorySelect(discord.ui.Select):
@@ -2420,8 +2430,16 @@ class RetrieveCategorySelect(discord.ui.Select):
                 view=None,
             )
             return
+        select_embed = make_embed(
+            self.lang,
+            "Выберите товар" if self.lang == "ru" else "Choose a product",
+            "Выберите товар из списка. Доступны только товары с подтверждённой лицензией и загруженным файлом."
+            if self.lang == "ru" else
+            "Choose a product from the list. Only products with a verified license and an uploaded file are shown.",
+            footer_text="ZTech • Product retrieval",
+        )
         await interaction.response.edit_message(
-            content="Выберите купленный товар. / Select your licensed product.",
+            content=None, embed=select_embed,
             view=RetrieveProductView(self.owner_id, products, self.lang),
         )
 
@@ -2448,8 +2466,16 @@ async def retrieve_command(interaction: discord.Interaction) -> None:
         return
     # One public menu message: category selection edits this message into the
     # product selector; product selection edits it into the public chat button.
+    menu_embed = make_embed(
+        lang,
+        "Получение товара" if lang == "ru" else "Retrieve a product",
+        "Выберите категорию, чтобы увидеть доступные вам товары. Бот проверит лицензию перед выдачей файла."
+        if lang == "ru" else
+        "Choose a category to view your available products. ZTech will verify your license before providing the download.",
+        footer_text="ZTech • Product retrieval",
+    )
     await interaction.response.send_message(
-        "Выберите категорию товара. / Select a product category.",
+        embed=menu_embed,
         view=RetrieveCategoryView(interaction.user.id, categories, lang),
         ephemeral=False,
     )
