@@ -802,11 +802,10 @@ class ZTechBot(commands.Bot):
                  OAUTH_WEB_PORT, oauth_enabled, downloads_enabled)
         if not downloads_enabled:
             log.warning("Signed browser downloads are disabled: configure DOWNLOAD_PUBLIC_BASE_URL and DOWNLOAD_SIGNING_SECRET.")
-        logger.info(
-            "PORT diagnostic: PORT=%s, OAUTH_WEB_PORT=%s",
-            os.getenv("PORT"),
-            os.getenv("OAUTH_WEB_PORT")
-            )
+        print(
+                f"PORT diagnostic: PORT={os.getenv('PORT')}, "
+                f"OAUTH_WEB_PORT={os.getenv('OAUTH_WEB_PORT')}"
+        )
 
     async def close(self) -> None:
         if self._oauth_runner is not None:
