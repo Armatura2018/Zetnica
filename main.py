@@ -64,7 +64,9 @@ BRAND_LOGO_URL = os.getenv("BRAND_LOGO_URL", "").strip()
 ROBLOX_CLIENT_ID = os.getenv("ROBLOX_CLIENT_ID", "").strip()
 ROBLOX_CLIENT_SECRET = os.getenv("ROBLOX_CLIENT_SECRET", "").strip()
 ROBLOX_REDIRECT_URI = os.getenv("ROBLOX_REDIRECT_URI", "").strip()
-OAUTH_WEB_PORT = env_int("OAUTH_WEB_PORT", env_int("PORT", 8080))
+# Bothost domain routing for zetnica.bothost.tech targets port 8080.
+# Keep this explicit: generic PORT may point at a different service port.
+OAUTH_WEB_PORT = env_int("OAUTH_WEB_PORT", 8080)
 # Secure browser downloads. Set DOWNLOAD_PUBLIC_BASE_URL to the public HTTPS
 # origin assigned by Bothost (without a trailing slash), and set a long random
 # DOWNLOAD_SIGNING_SECRET. The web route is served by this same aiohttp app.
@@ -759,10 +761,12 @@ class ZTechBot(commands.Bot):
     async def setup_hook(self) -> None:
         local_names = sorted(command.name for command in self.tree.get_commands())
         log.info("Application commands loaded locally (%s): %s", len(local_names), ", ".join(local_names) or "none")
+        # Global sync is required for application commands to be available in DMs.
+        global_synced = await self.tree.sync()
+        log.info("Global application commands synced (%s).", len(global_synced))
         if GUILD_ID:
             guild_obj = discord.Object(id=GUILD_ID)
-            # Commands are declared globally in this module and copied into the
-            # configured support server for near-instant guild command updates.
+            # Also copy commands to the configured server for near-instant guild updates.
             self.tree.copy_global_to(guild=guild_obj)
             synced = await self.tree.sync(guild=guild_obj)
             synced_names = sorted(command.name for command in synced)
@@ -771,8 +775,7 @@ class ZTechBot(commands.Bot):
                 GUILD_ID, len(synced_names), ", ".join(synced_names) or "none",
             )
         else:
-            synced = await self.tree.sync()
-            synced_names = sorted(command.name for command in synced)
+            synced_names = sorted(command.name for command in global_synced)
             log.warning("GUILD_ID is empty; global commands synced (%s): %s", len(synced_names), ", ".join(synced_names))
         # Re-register the staff approval buttons for applications still waiting after a restart.
         for row in self.db.pending_tickets():
@@ -780,21 +783,25 @@ class ZTechBot(commands.Bot):
 
         oauth_enabled = bool(ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET and ROBLOX_REDIRECT_URI)
         downloads_enabled = bool(DOWNLOAD_PUBLIC_BASE_URL and DOWNLOAD_SIGNING_SECRET)
-        if oauth_enabled or downloads_enabled:
-            app = web.Application(client_max_size=16 * 1024)
-            app["ztech_bot"] = self
-            if oauth_enabled:
-                app.router.add_get("/roblox/callback", roblox_oauth_callback)
-            if downloads_enabled:
-                app.router.add_get("/download/{token}", download_product_file)
-            self._oauth_runner = web.AppRunner(app, access_log=None)
-            await self._oauth_runner.setup()
-            site = web.TCPSite(self._oauth_runner, host="0.0.0.0", port=OAUTH_WEB_PORT)
-            await site.start()
-            log.info("ZTech HTTP endpoints listening on port %s (OAuth=%s, downloads=%s)",
-                     OAUTH_WEB_PORT, oauth_enabled, downloads_enabled)
-        else:
-            log.warning("HTTP features disabled: configure Roblox OAuth and/or DOWNLOAD_PUBLIC_BASE_URL + DOWNLOAD_SIGNING_SECRET.")
+        # Always bind the HTTP port expected by Bothost's reverse proxy. Previously
+        # the server was skipped entirely unless OAuth/download env vars were set,
+        # which made the domain return 502 Bad Gateway even while Discord was online.
+        app = web.Application(client_max_size=16 * 1024)
+        app["ztech_bot"] = self
+        app.router.add_get("/", health_check)
+        app.router.add_get("/health", health_check)
+        if oauth_enabled:
+            app.router.add_get("/roblox/callback", roblox_oauth_callback)
+        if downloads_enabled:
+            app.router.add_get("/download/{token}", download_product_file)
+        self._oauth_runner = web.AppRunner(app, access_log=None)
+        await self._oauth_runner.setup()
+        site = web.TCPSite(self._oauth_runner, host="0.0.0.0", port=OAUTH_WEB_PORT)
+        await site.start()
+        log.info("ZTech HTTP server listening on port %s (OAuth=%s, downloads=%s)",
+                 OAUTH_WEB_PORT, oauth_enabled, downloads_enabled)
+        if not downloads_enabled:
+            log.warning("Signed browser downloads are disabled: configure DOWNLOAD_PUBLIC_BASE_URL and DOWNLOAD_SIGNING_SECRET.")
 
     async def close(self) -> None:
         if self._oauth_runner is not None:
@@ -1025,6 +1032,11 @@ class ZTechBot(commands.Bot):
 
 
 bot = ZTechBot()
+
+
+async def health_check(request: web.Request) -> web.Response:
+    """Simple health endpoint for the Bothost reverse proxy."""
+    return web.Response(text="ZTech is online", content_type="text/plain")
 
 
 def make_download_token(user_id: int, product_id: int, expires_at: int) -> str:
@@ -2293,6 +2305,7 @@ class RetrieveProductSelect(discord.ui.Select):
     def __init__(self, owner_id: int, products: list[sqlite3.Row], lang: str):
         self.owner_id = owner_id
         self.lang = lang
+        self.products_by_id = {int(row["id"]): row for row in products}
         options = [discord.SelectOption(
             label=(row["name_ru"] if lang == "ru" else row["name_en"])[:100],
             value=str(row["id"]),
@@ -2310,20 +2323,28 @@ class RetrieveProductSelect(discord.ui.Select):
             return
         stored = bot.db.storage_file(product_id)
         if stored is None:
-            await interaction.response.send_message("Файл этого товара ещё не загружен командой поддержки. / The file has not been uploaded yet.", ephemeral=True)
+            await interaction.response.send_message("Файл этого товара ещё не загружен. / The product file has not been uploaded yet.", ephemeral=True)
             return
-        if not DOWNLOAD_PUBLIC_BASE_URL or not DOWNLOAD_SIGNING_SECRET:
-            await interaction.response.send_message("Загрузка пока не настроена на хостинге. / Downloads are not configured on the host yet.", ephemeral=True)
+        if bot.user is None:
+            await interaction.response.send_message("Бот ещё запускается. Попробуйте позже.", ephemeral=True)
             return
-        expires = int(time.time()) + DOWNLOAD_LINK_TTL_SECONDS
-        token = make_download_token(self.owner_id, product_id, expires)
-        url = f"{DOWNLOAD_PUBLIC_BASE_URL}/download/{token}"
-        view = discord.ui.View(timeout=DOWNLOAD_LINK_TTL_SECONDS)
-        view.add_item(discord.ui.Button(label="Скачать ZIP / Download ZIP", style=discord.ButtonStyle.link, url=url))
-        await interaction.response.send_message(
-            f"Ссылка действует 5 минут. Её можно запросить снова через `/retrieve`.\n"
-            f"This link expires in 5 minutes. Run `/retrieve` again for another link.",
-            view=view, ephemeral=True,
+
+        # A Discord link button cannot silently open a DM or send a file.
+        # It opens the bot's profile/chat entry; the user can then message it.
+        chat_url = f"https://discord.com/users/{bot.user.id}"
+        view = discord.ui.View(timeout=None)
+        view.add_item(discord.ui.Button(
+            label="Открыть чат с ZTech / Open ZTech chat",
+            style=discord.ButtonStyle.link,
+            url=chat_url,
+        ))
+        name = product["name_ru"] if self.lang == "ru" else product["name_en"]
+        await interaction.response.edit_message(
+            content=(
+                f"Лицензия на **{name}** подтверждена. Нажмите кнопку ниже, чтобы открыть чат с ZTech.\n"
+                "License verified. Use the button below to open the ZTech chat."
+            ),
+            view=view,
         )
 
 
@@ -2331,23 +2352,30 @@ class RetrieveCategorySelect(discord.ui.Select):
     def __init__(self, owner_id: int, categories: list[sqlite3.Row], lang: str):
         self.owner_id = owner_id
         self.lang = lang
-        options = [discord.SelectOption(label=(row["name_ru"] if lang == "ru" else row["name_en"])[:100], value=row["key"])
-                   for row in categories[:25]]
+        options = [discord.SelectOption(
+            label=(row["name_ru"] if lang == "ru" else row["name_en"])[:100],
+            value=row["key"],
+        ) for row in categories[:25]]
         super().__init__(placeholder="Выберите категорию / Select a category", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=True)
             return
-        products = [p for p in bot.db.list_products(self.values[0])
-                    if bot.db.user_owns_product(self.owner_id, p)]
-        products = [p for p in products if bot.db.storage_file(int(p["id"])) is not None]
+        products = [
+            p for p in bot.db.list_products(self.values[0])
+            if bot.db.user_owns_product(self.owner_id, p)
+            and bot.db.storage_file(int(p["id"])) is not None
+        ]
         if not products:
-            await interaction.response.send_message("В этой категории нет доступных вам файлов. / No downloadable licensed files in this category.", ephemeral=True)
+            await interaction.response.edit_message(
+                content="В этой категории нет доступных вам товаров с загруженными файлами. / No licensed downloadable products in this category.",
+                view=None,
+            )
             return
-        await interaction.response.send_message(
-            "Выберите купленный товар. / Select your purchased product.",
-            view=RetrieveProductView(self.owner_id, products, self.lang), ephemeral=True,
+        await interaction.response.edit_message(
+            content="Выберите купленный товар. / Select your licensed product.",
+            view=RetrieveProductView(self.owner_id, products, self.lang),
         )
 
 
@@ -2363,22 +2391,20 @@ class RetrieveProductView(discord.ui.View):
         self.add_item(RetrieveProductSelect(owner_id, products, lang))
 
 
-@bot.tree.command(name="retrieve", description="Get a secure download link for a product you own")
+@bot.tree.command(name="retrieve", description="Choose a licensed ZTech product")
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def retrieve_command(interaction: discord.Interaction) -> None:
     lang = "ru" if str(interaction.locale).lower().startswith("ru") else "en"
     categories = bot.db.list_categories()
     if not categories:
-        await interaction.response.send_message("Каталог пока пуст. / The catalog is empty.", ephemeral=True)
+        await interaction.response.send_message("Каталог пока пуст. / The catalog is empty.", ephemeral=interaction.guild is not None)
         return
-    if not DOWNLOAD_PUBLIC_BASE_URL or not DOWNLOAD_SIGNING_SECRET:
-        await interaction.response.send_message(
-            "Загрузка пока не настроена. Администратор должен задать DOWNLOAD_PUBLIC_BASE_URL и DOWNLOAD_SIGNING_SECRET на хостинге.",
-            ephemeral=True,
-        )
-        return
+    # One public menu message: category selection edits this message into the
+    # product selector; product selection edits it into the public chat button.
     await interaction.response.send_message(
         "Выберите категорию товара. / Select a product category.",
-        view=RetrieveCategoryView(interaction.user.id, categories, lang), ephemeral=True,
+        view=RetrieveCategoryView(interaction.user.id, categories, lang),
+        ephemeral=False,
     )
 
 
